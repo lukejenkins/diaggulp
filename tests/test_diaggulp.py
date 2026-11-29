@@ -40,11 +40,12 @@ class _FakeSpcClient:
 class TestSpcUnlock:
     """_try_spc_unlock orchestration over DiagClient.unlock_spc."""
 
-    def test_auto_tries_vendor_list_in_order_until_accepted(self):
-        # The Telit-form 0000 is accepted; auto must try 000000 first.
+    def test_auto_never_tries_the_telit_0000_form(self):
+        # The LM960A18 answers 0x41 with BAD_CMD for every body, so the Telit
+        # "0000" entry (learned under 0x46, which acks anything) is gone.
         client = _FakeSpcClient(accept="0000")
-        assert diaggulp._try_spc_unlock(client, "auto") is True
-        assert client.calls == ["000000", "0000"]
+        assert diaggulp._try_spc_unlock(client, "auto") is False
+        assert client.calls == ["000000"]
 
     def test_auto_first_code_accepted_short_circuits(self):
         client = _FakeSpcClient(accept="000000")
@@ -54,7 +55,7 @@ class TestSpcUnlock:
     def test_auto_none_accepted_returns_false_and_tries_all(self):
         client = _FakeSpcClient(accept="deadbeef")  # nothing in the list matches
         assert diaggulp._try_spc_unlock(client, "auto") is False
-        assert client.calls == ["000000", "0000"]
+        assert client.calls == ["000000"]
 
     def test_literal_code_is_tried_verbatim(self):
         client = _FakeSpcClient(accept="123456")
@@ -68,7 +69,9 @@ class TestSpcUnlock:
 
     def test_spc_auto_list_matches_capture_tool(self):
         # Keep the vendor SPC list in sync with capture_dlf_from_diag.py.
-        assert diaggulp._SPC_AUTO == ["000000", "0000"]
+        from diagmunge.munge import capture_dlf_from_diag
+        assert diaggulp._SPC_AUTO == ["000000"]
+        assert capture_dlf_from_diag._SPC_AUTO == diaggulp._SPC_AUTO
 
 
 class TestParseSize:

@@ -139,6 +139,10 @@ def test_the_flag_parses_and_defaults_off():
     """Opt-in, like --restore-f3-mask-on-exit: a run meant to leave QSH armed must keep it."""
     src = open(os.path.join(os.path.dirname(__file__), "..", "diaggulp.py")).read()
     assert '"--disarm-qsh-on-exit", action="store_true"' in src
-    # teardown gates on THIS run's arm, never on the flag alone
-    assert "if not qsh_armed_here:" in src
+    # teardown gates on THIS run's arm, never on the flag alone. The
+    # gate is _qsh_exit_disarm(trace_armed=…, metrics_armed=…), whose behaviour
+    # is pinned in test_diaggulp_qsh_metrics_disarm_7269.py.
+    assert "trace_armed=qsh_armed_here" in src
+    assert "metrics_armed=qsh_metrics_armed_here" in src
     assert "qsh_armed_here = _enable_qsh_trace(" in src
+    assert "qsh_metrics_armed_here = _enable_qsh_metrics(" in src

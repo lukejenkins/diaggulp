@@ -60,20 +60,25 @@ Usage
 -----
 
     # Pipe raw DIAG to stdout, parse downstream
-    diaggulp.py /dev/ttyUSB0 | your-diag-decoder - parsed.jsonl
+    diaggulp /dev/ttyUSB0 | your-diag-decoder - parsed.jsonl
 
     # Capture to a single file (no rotation)
-    diaggulp.py /dev/ttyUSB0 -o capture.dlf
+    diaggulp /dev/ttyUSB0 -o capture.dlf
 
     # Wardriving: rotate every 100 MB or 10 minutes, whichever comes first
-    diaggulp.py /dev/ttyUSB0 -o /data/wardrive_%s.dlf \\
-                  --rotate-size 100M --rotate-interval 600
+    diaggulp /dev/ttyUSB0 -o /data/wardrive_%s.dlf \\
+               --rotate-size 100M --rotate-interval 600
 
-    # TCP transport (for diag_socket_log)
-    diaggulp.py --transport tcp --host 192.168.1.1 --port 2500 -o capture.dlf
+    # TCP, listening: diag_socket_log on the modem connects IN to us
+    diaggulp --transport tcp --host 0.0.0.0 --port 2500 -o capture.dlf
+
+    # TCP, dialing: a device that LISTENS for DIAG (e.g. the diagbarf sink)
+    diaggulp --transport tcp-connect --host 192.168.1.1 --port 43555 -o capture.dlf
 
     # UDP transport (for diag_udp_fwd on the modem)
-    diaggulp.py --transport udp --port 2500 -o capture.dlf
+    diaggulp --transport udp --port 2500 -o capture.dlf
+
+(From a source checkout, run ``python diaggulp.py`` in place of ``diaggulp``.)
 
 CPU expectations
 ----------------
@@ -212,6 +217,7 @@ from diagmunge.diag_cmd import (
     build_event_report_enable,
     parse_event_mask_reply,
     build_subsys_command,
+    build_qsh_metrics_disable,
     build_qsh_metrics_enable,
     build_qsh_trace_maskset_set,
 )
@@ -517,9 +523,11 @@ def _all_logs_mask_bytes(bitsize: int) -> bytes:
 
 # Vendor SPC bodies to try, in order, when --spc auto is requested. The EG25/EC25
 # MDM9607 family was reported to gate LOG_CONFIG (0x73) behind an SPC;
-# the gate did not reproduce on two EG25-G builds. DIAG_SPC_F is 0x41. The
-# Quectel reference 000000 first, then the Telit-form 0000.
-_SPC_AUTO = ["000000", "0000"]
+# the gate did not reproduce on two EG25-G builds. DIAG_SPC_F is 0x41.
+# Only the reference default 000000. The Telit "0000" entry was dropped
+#: it was learned under 0x46, which acks anything, and the LM960A18
+# (32.01.110) answers 0x41 with DIAG_BAD_CMD_F for every body, "0000" included.
+_SPC_AUTO = ["000000"]
 
 
 def _try_spc_unlock(client: DiagClient, spc_arg: str) -> bool:
@@ -726,7 +734,44 @@ def _narrow_mask_bytes(
     return {lt: bytes(m) for lt, m in by_type.items()}
 
 
-def _build_narrow_mask(client: DiagClient, log_codes: "list[int]") -> None:
+def _drop_unsupported_codes(
+    bitsizes: "tuple[int, ...]", log_codes: "list[int]"
+) -> "tuple[list[int], list[int]]":
+    """Pure: split ``log_codes`` into (advertised, not advertised) by the modem's
+    RETRIEVE_RANGES table, keeping the input order.
+
+    For ``--skip-unsupported-log-codes``: a caller with one code list for many
+    modems (diagtui's presets carry NR5G 0xB821, which an LTE-only EG25-G does
+    not advertise) drops the rest instead of failing the capture."""
+    kept: "list[int]" = []
+    dropped: "list[int]" = []
+    for code in log_codes:
+        log_type, item = code >> 12, code & 0xFFF
+        ok = log_type < len(bitsizes) and item < bitsizes[log_type]
+        (kept if ok else dropped).append(code)
+    return kept, dropped
+
+
+def _skip_unsupported(bitsizes, log_codes, tag: str = "") -> "list[int]":
+    """Apply ``--skip-unsupported-log-codes``: warn about and drop codes the
+    modem does not advertise; refuse when none are left."""
+    kept, dropped = _drop_unsupported_codes(bitsizes, log_codes)
+    if dropped:
+        print(
+            f"diaggulp: {tag}skipped {len(dropped)} log code(s) this modem does "
+            f"not advertise: " + ", ".join(f"0x{c:04X}" for c in dropped),
+            file=sys.stderr,
+        )
+    if not kept:
+        raise ValueError(
+            "none of the requested log codes are advertised by this modem: "
+            + ", ".join(f"0x{c:04X}" for c in log_codes)
+        )
+    return kept
+
+
+def _build_narrow_mask(client: DiagClient, log_codes: "list[int]",
+                       skip_unsupported: bool = False) -> None:
     """Send a log mask subscribing to ONLY ``log_codes`` (+ nothing else).
 
     The all-logs mask (:func:`_build_all_logs_mask`) subscribes to every code in
@@ -756,6 +801,8 @@ def _build_narrow_mask(client: DiagClient, log_codes: "list[int]") -> None:
         raise RuntimeError(f"RETRIEVE_RANGES failed (status={status})")
 
     bitsizes = unpack_from("<16I", resp, calcsize(LOG_CFG_HDR_FMT))
+    if skip_unsupported:
+        log_codes = _skip_unsupported(bitsizes, log_codes)
 
     # Compute every mask BEFORE sending any — an out-of-range code raises here,
     # so we never half-apply a mask and leave the modem in a partial state.
@@ -937,7 +984,7 @@ def _enable_ext_msg_f3(
         )
 
 
-def _enable_qsh_metrics(client: DiagClient) -> None:
+def _enable_qsh_metrics(client: DiagClient) -> bool:
     """Globally enable QSH (Subsystem Health) metrics for the capture.
 
     Complements the log mask (:func:`_build_all_logs_mask`), F3 arming
@@ -958,6 +1005,10 @@ def _enable_qsh_metrics(client: DiagClient) -> None:
     part may time out. None of that should abort a capture — QSH metrics are an
     additive bonus on top of the log + F3 streams — so every failure mode here
     is logged and swallowed.
+
+    Returns ``True`` only when the enable came back status 0, so the caller
+    knows this run armed metrics and ``--disarm-qsh-on-exit`` owes a disable
+    .
     """
     inner = build_qsh_metrics_enable()
     try:
@@ -965,23 +1016,95 @@ def _enable_qsh_metrics(client: DiagClient) -> None:
     except Exception as exc:  # transport hiccup — never fatal for QSH arming
         print(f"diaggulp: QSH-metrics enable skipped (transport: {exc})",
               file=sys.stderr)
-        return
+        return False
     if res is None:
         print("diaggulp: QSH-metrics enable timed out (part may not implement "
               "QSH); continuing", file=sys.stderr)
-        return
+        return False
     op, body = res
     if op == DIAG_BAD_CMD_F:
         print("diaggulp: QSH-metrics not supported on this part "
               "(0x13 BAD_CMD — pre-SDX); continuing", file=sys.stderr)
-        return
+        return False
     status = int.from_bytes(body[3:7], "little") if len(body) >= 7 else -1
     if status == 0:
         print("diaggulp: enabled QSH metrics (0x9002 global enable, status 0)",
               file=sys.stderr)
-    else:
-        print(f"diaggulp: QSH-metrics enable returned status {status} "
-              "(non-zero); continuing", file=sys.stderr)
+        return True
+    print(f"diaggulp: QSH-metrics enable returned status {status} "
+          "(non-zero); continuing", file=sys.stderr)
+    return False
+
+
+def _disarm_qsh_metrics(client: DiagClient) -> str:
+    """Send the ``0x9002`` QSH-metrics disable this run owes. Never raises.
+
+    The metrics enable latches like the 0x9001 trace maskset (the same
+    latched-arm class): on a MiFi 8800L (SDX20) it stayed on after a ``--disarm-qsh-on-exit``
+    run that cleared only the trace, until a power-cycle. There is no metrics
+    GET and no stream known to gauge it by, so the verdict is the reply status:
+    ``"status 0"`` is an ACK, not a stream-verified disarm, and says so.
+
+    Returns ``"ok"``, ``"status <n>"``, ``"rejected"``, ``"no-reply"`` or
+    ``"raised"``.
+    """
+    inner = build_qsh_metrics_disable()
+    try:
+        res = client._send_recv(inner[0], inner[1:], timeout=5.0)
+    except Exception as exc:  # teardown must never raise
+        print(f"diaggulp: ⚠️ QSH-metrics disable raised ({exc}); metrics are "
+              "LEFT ENABLED", file=sys.stderr)
+        return "raised"
+    if res is None:
+        print("diaggulp: ⚠️ QSH-metrics disable timed out; metrics are LEFT "
+              "ENABLED", file=sys.stderr)
+        return "no-reply"
+    op, body = res
+    if op == DIAG_BAD_CMD_F:
+        print("diaggulp: ⚠️ QSH-metrics disable was rejected (DIAG_BAD_CMD_F); "
+              "metrics are LEFT ENABLED", file=sys.stderr)
+        return "rejected"
+    status = int.from_bytes(body[3:7], "little") if len(body) >= 7 else -1
+    if status != 0:
+        print(f"diaggulp: ⚠️ QSH-metrics disable returned status {status}; treat "
+              "metrics as still enabled", file=sys.stderr)
+        return f"status {status}"
+    print("diaggulp: disabled QSH metrics (0x9002 off, status 0; ACK only, no "
+          "stream gauge for metrics)", file=sys.stderr)
+    return "ok"
+
+
+def _qsh_exit_disarm(client: DiagClient, *, trace_armed: bool,
+                     metrics_armed: bool) -> dict:
+    """``--disarm-qsh-on-exit``: undo every QSH arm THIS run made.
+
+    The trace maskset (0x9001) and the metrics enable (0x9002) are separate
+    arms, and both latch. Previously only the trace was undone. Each is undone
+    only when this run's own arm came back status 0. Returns the teardown
+    verdict, ``{"trace": ..., "metrics": ...}``, each ``"not-armed-here"`` or
+    the disarm's own result.
+    """
+    verdict = {"trace": "not-armed-here", "metrics": "not-armed-here"}
+    if not (trace_armed or metrics_armed):
+        print(
+            "diaggulp: --disarm-qsh-on-exit was requested but this run "
+            "armed neither QSH trace nor QSH metrics (--no-qsh-trace / no "
+            "--qsh-enable, a passive transport, or a non-zero arm status) — "
+            "leaving QSH alone",
+            file=sys.stderr,
+        )
+        return verdict
+    if trace_armed:
+        try:
+            ok = _disarm_qsh_trace(client)
+            verdict["trace"] = "verified" if ok else "unverified"
+        except Exception as exc:      # teardown must never raise
+            print(f"diaggulp: ⚠️ QSH-trace disarm raised ({exc}); the "
+                  "maskset is left armed", file=sys.stderr)
+            verdict["trace"] = "raised"
+    if metrics_armed:
+        verdict["metrics"] = _disarm_qsh_metrics(client)
+    return verdict
 
 
 def _enable_qsh_trace(
@@ -1551,6 +1674,304 @@ _F3_LEVEL_ORDER = ("low", "med", "high", "error", "fatal")
 _F3_PRESETS: dict[str, tuple[int, ...]] = {
     "ml1": (1007, 3001, 9509, 9520),   # LTE/NR ML1 + search trace
 }
+
+
+def _write_report_json(path: str, report: dict) -> None:
+    """Write ``--report-json`` atomically (temp file + rename). Never raises:
+    it runs inside the disarming teardown."""
+    try:
+        tmp = f"{path}.tmp{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2, default=str)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except Exception as exc:  # noqa: BLE001 — teardown must never raise
+        print(f"diaggulp: ⚠️ could not write --report-json {path}: {exc}",
+              file=sys.stderr)
+
+
+# ── capture as a function: a handle over a detached diaggulp ─────────
+#
+# A front end (a curses screen, a GUI, a script) starts a capture with
+# start_capture() and stops it with Capture.stop(). The capture is its own
+# process in its own session, on purpose: quitting the front end leaves it
+# running, and Capture.load() finds it again from its state file. stop() sends
+# SIGTERM, which takes the disarming teardown, and returns that teardown's
+# --report-json; SIGKILL, only after the timeout, skips the disarms and says so.
+
+#: The disarming flags every start_capture() run gets unless disarm=False.
+CAPTURE_DISARM = ("--disarm-logs-on-exit", "--disarm-qsh-on-exit",
+                  "--restore-f3-mask-on-exit")
+CAPTURE_STOP_TIMEOUT_S = 30.0
+
+
+def capture_cmd() -> list[str]:
+    """The command that runs this diaggulp: this interpreter and this file, so
+    the child is the same diaggulp as the caller's, venv or tree alike."""
+    return [sys.executable, os.path.abspath(__file__)]
+
+
+def _have_procfs() -> bool:
+    """Linux has /proc; macOS does not. Checked per call, not at import."""
+    return os.path.exists("/proc/self/stat")
+
+
+def _ps(pid: int) -> "tuple[str, bytes] | None":
+    """``(state letter, command line)`` from ``ps`` for a host without /proc
+    (macOS), or None if the pid is gone. ``-o stat= -o command=`` reads
+    the same on BSD/macOS and Linux procps.
+
+    ⛔ ``-ww`` is required: without a TTY both ``ps`` implementations cut the
+    command at the terminal width (79/80 columns, or ``$COLUMNS``), and the
+    ``diaggulp`` word sits past it in a venv-path command line, so every live
+    capture read as dead."""
+    import subprocess  # noqa: PLC0415
+    try:
+        r = subprocess.run(["ps", "-ww", "-o", "stat=", "-o", "command=", "-p", str(int(pid))],
+                           capture_output=True, timeout=5)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    line = r.stdout.strip()
+    if r.returncode != 0 or not line:
+        return None
+    st, _, cmd = line.partition(b" ")
+    return st[:1].decode(errors="replace"), cmd.strip()
+
+
+def _proc_state(pid: int) -> str:
+    """The one-letter state ('R', 'S', 'Z', ...), '' if gone. From /proc/<pid>/stat
+    on Linux, from ``ps`` where there is no procfs, as on macOS."""
+    if not _have_procfs():
+        got = _ps(pid)
+        return got[0] if got else ""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            return fh.read().rsplit(b")", 1)[1].split()[0].decode()
+    except (OSError, IndexError):
+        return ""
+
+
+def _cmdline(pid: int) -> "bytes | None":
+    """The process's command line, b'' if not yet readable, None if gone."""
+    if not _have_procfs():
+        got = _ps(pid)
+        if got is None or got[0] in ("Z", "X"):
+            return None
+        return got[1]
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def capture_alive(pid: "int | None", settle: float = 0.05) -> bool:
+    """Is a diaggulp still running under this pid? Read from /proc, or ``ps``
+    on macOS, not waitpid: a capture started by an earlier front-end
+    instance is not this process's child.
+
+    An empty cmdline is ambiguous. A zombie has one, and so does a process that
+    has just exec'd: on Linux 7.1 / Python 3.14, 287 of 300 reads straight after
+    ``Popen`` returned came back empty while the child was already running (state
+    R), and the cmdline filled within 0.15 ms. So an empty read is retried for up
+    to ``settle`` seconds, unless the state says the process is dead (Z/X).
+    """
+    if not pid:
+        return False
+    deadline = time.monotonic() + settle
+    while True:
+        cmd = _cmdline(pid)
+        if cmd is None:
+            return False
+        if cmd:
+            return b"diaggulp" in cmd
+        if _proc_state(pid) in ("", "Z", "X") or time.monotonic() >= deadline:
+            return False
+        time.sleep(0.001)
+
+
+class CaptureStatus(NamedTuple):
+    running: bool
+    bytes: int                       # size of the capture file
+    rate: "float | None"             # bytes/s since the previous status() call
+    last_data_s: "float | None"      # seconds since the file last grew
+
+
+class Capture:
+    """A running (or finished) diaggulp capture, rebuilt from its state file.
+
+    The state file is JSON: ``pid``, ``argv``, ``file``, ``log``, ``report``,
+    ``started_at``, then ``stopped_at`` / ``killed`` once stopped, plus whatever
+    ``meta`` the caller gave :func:`start_capture`. Another process can
+    :meth:`load` it and stop the capture.
+    """
+
+    def __init__(self, state_path, record: dict):
+        self.state_path = Path(state_path)
+        self.record = record
+        self._prev: "tuple[float, int] | None" = None
+
+    @classmethod
+    def load(cls, state_path) -> "Capture | None":
+        try:
+            return cls(state_path, json.loads(Path(state_path).read_text()))
+        except (OSError, ValueError):
+            return None
+
+    @property
+    def pid(self) -> "int | None":
+        return self.record.get("pid")
+
+    def alive(self) -> bool:
+        return capture_alive(self.pid)
+
+    def _save(self) -> None:
+        tmp = self.state_path.with_name(self.state_path.name + ".tmp")
+        tmp.write_text(json.dumps(self.record, indent=2) + "\n")
+        os.replace(tmp, self.state_path)
+
+    def report(self) -> "dict | None":
+        """The teardown's ``--report-json``, once the capture has exited."""
+        try:
+            return json.loads(Path(self.record["report"]).read_text())
+        except (KeyError, OSError, ValueError, TypeError):
+            return None
+
+    def status(self) -> CaptureStatus:
+        """Size, growth rate since the last call, and liveness."""
+        try:
+            st = os.stat(self.record["file"])
+            size, age = st.st_size, time.time() - st.st_mtime
+        except (KeyError, OSError):
+            size, age = 0, None
+        now = time.monotonic()
+        rate = None
+        if self._prev and now > self._prev[0]:
+            rate = max(0.0, (size - self._prev[1]) / (now - self._prev[0]))
+        self._prev = (now, size)
+        return CaptureStatus(self.alive(), size, rate, age)
+
+    def stop(self, timeout: float = CAPTURE_STOP_TIMEOUT_S, on_progress=None) -> dict:
+        """SIGTERM, wait for the disarming teardown, SIGKILL only after ``timeout``.
+
+        ``on_progress(done, total, line)`` gets the seconds waited, the timeout
+        and a line to show. Returns ``{"stopped", "killed", "report"}``:
+        ``report`` is the teardown's ``--report-json`` (``None`` after a SIGKILL,
+        which skips the disarms, so the modem may still be logging).
+        """
+        emit = on_progress or (lambda *a: None)
+        pid = self.pid
+        if not self.alive():
+            return {"stopped": False, "killed": False, "report": self.report(),
+                    "why": "nothing running"}
+        os.kill(pid, signal.SIGTERM)
+        emit(0, int(timeout), "Stopping: turning the modem's logging back off…")
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout and self.alive():
+            time.sleep(0.3)
+        killed = False
+        if self.alive():
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                os.kill(pid, signal.SIGKILL)
+            killed = True
+            emit(int(timeout), int(timeout), "⚠ diaggulp did not exit in time and was "
+                 "killed: the modem may still be logging")
+        else:
+            emit(int(time.monotonic() - t0), int(timeout), "diaggulp stopped")
+        self.record.update(stopped_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                           killed=killed)
+        self._save()
+        return {"stopped": True, "killed": killed,
+                "report": None if killed else self.report()}
+
+
+def start_capture(port: str, out, *, state_path, preset: "str | None" = None,
+                  args=(), log=None, meta: "dict | None" = None,
+                  disarm: bool = True, cmd: "list[str] | None" = None) -> Capture:
+    """Start diaggulp on ``port`` writing ``out``, detached, and return its handle.
+
+    ``preset`` names a ``diagmunge.presets`` capture preset; ``args`` are more
+    diaggulp options. With ``disarm`` (the default) the capture undoes what it
+    armed when it stops, and verifies it (:data:`CAPTURE_DISARM`). stdout and
+    stderr go to ``log`` (default ``<out>.log``); the teardown report goes to
+    ``<out>.report.json``. The child runs in its own session, so it outlives
+    the caller; it is still reaped promptly if it exits while the caller runs.
+    ``cmd`` replaces :func:`capture_cmd` (a test seam).
+    """
+    import subprocess  # noqa: PLC0415
+    out = Path(out)
+    log = Path(log) if log else out.with_suffix(".log")
+    report = out.with_suffix(".report.json")
+    argv = [*(cmd or capture_cmd()), port, "-o", str(out),
+            *(CAPTURE_DISARM if disarm else ()), "--report-json", str(report),
+            *(["--capture-preset", preset] if preset else []), *args]
+    with open(log, "w") as err:
+        proc = subprocess.Popen(argv, stdout=err, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+    # Reap at once on exit, instead of a `[diaggulp] <defunct>` under the caller.
+    threading.Thread(target=proc.wait, name=f"reap-diaggulp-{proc.pid}",
+                     daemon=True).start()
+    rec = {**(meta or {}), "pid": proc.pid, "argv": argv, "file": str(out),
+           "log": str(log), "report": str(report), "port": port, "preset": preset,
+           "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    cap = Capture(state_path, rec)
+    cap._save()
+    return cap
+
+
+def capture_preset_argv(name: str) -> list[str]:
+    """The diaggulp options for a named capture preset (``diagmunge.presets``).
+
+    The presets are data shared by every front end (which log codes; F3, QSH
+    trace and QSH enable on or off); this is where they meet diaggulp's own
+    options. ``log_codes=None`` keeps diaggulp's all-logs default, ``()`` is
+    ``--no-mask``. Raises ``KeyError`` for an unknown name.
+    """
+    from diagmunge.presets import CAPTURE_PRESETS  # noqa: PLC0415
+
+    p = CAPTURE_PRESETS[name]
+    argv: list[str] = []
+    if not p.qsh_trace:
+        argv.append("--no-qsh-trace")
+    if not p.qsh_enable:
+        argv.append("--no-qsh-enable")
+    if not p.f3:
+        argv.append("--no-ext-msg-f3")
+    if p.log_codes == ():
+        argv.append("--no-mask")
+    elif p.log_codes is not None:
+        for code in p.log_codes:
+            argv += ["--log-code", f"0x{code:04X}"]
+        # One list serves every modem: a code this modem does not advertise (the
+        # NR5G 0xB821 on an LTE-only part) is dropped with a warning, not fatal.
+        argv.append("--skip-unsupported-log-codes")
+    return argv
+
+
+def expand_capture_preset(argv: list[str]) -> list[str]:
+    """Replace ``--capture-preset NAME`` (or ``=NAME``) with its options, in
+    place, so options given after it still apply. An unknown name is left for
+    argparse to reject with the list of choices."""
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        name = None
+        if arg == "--capture-preset" and i + 1 < len(argv):
+            name, i = argv[i + 1], i + 2
+        elif arg.startswith("--capture-preset="):
+            name, i = arg.split("=", 1)[1], i + 1
+        else:
+            out.append(arg)
+            i += 1
+            continue
+        try:
+            out += capture_preset_argv(name)
+        except KeyError:
+            out += ["--capture-preset", name]
+    return out
 
 
 def _f3_level_mask(level: str) -> int:
@@ -2560,12 +2981,15 @@ def _build_all_logs_mask_telit(client: DiagClient) -> None:
     )
 
 
-def _build_narrow_mask_telit(client: DiagClient, log_codes: "list[int]") -> None:
+def _build_narrow_mask_telit(client: DiagClient, log_codes: "list[int]",
+                             skip_unsupported: bool = False) -> None:
     """Narrow handshake for the flush-on-OUT Telit/SDX20 path.
 
     Reuses the pure :func:`_narrow_mask_bytes` builder; only the transport
     transaction differs from :func:`_build_narrow_mask`."""
     bitsizes = _telit_retrieve_ranges(client)
+    if skip_unsupported:
+        log_codes = _skip_unsupported(bitsizes, log_codes, tag="[telit-quirk] ")
     masks = _narrow_mask_bytes(bitsizes, log_codes)  # raises before any I/O on bad code
     for log_type, mask in sorted(masks.items()):
         _telit_set_mask(client, log_type, bitsizes[log_type], mask)
@@ -3254,14 +3678,11 @@ _LINKTYPE_LINUX_SLL = 113
 _LINKTYPE_LINUX_SLL2 = 276
 
 
-def _udp_ports_and_payload_from_ip(ip: bytes) -> "Optional[tuple[int, int, bytes]]":
-    """Return ``(src_port, dst_port, payload)`` for an IPv4/IPv6 UDP datagram,
-    else None.
-
-    Split out of :func:`_udp_payload_from_ip` so a caller can learn
-    WHICH port a datagram used without a second parse. The port-filtering
-    wrapper below preserves the original contract for every existing caller;
-    the port census is the only consumer that needs the ports themselves.
+def _udp_addrs_and_payload_from_ip(ip: bytes) -> "Optional[tuple[bytes, int, int, bytes]]":
+    """Return ``(src_addr, src_port, dst_port, payload)`` for an IPv4/IPv6 UDP
+    datagram, else None. ``src_addr`` is the raw 4- or 16-byte source address,
+    left unformatted so the per-packet cost stays a slice (the port census
+    scopes its alarm to the unit's own source address).
     """
     if len(ip) < 1:
         return None
@@ -3272,10 +3693,12 @@ def _udp_ports_and_payload_from_ip(ip: bytes) -> "Optional[tuple[int, int, bytes
         ihl = (ip[0] & 0x0F) * 4
         if ip[9] != 17 or len(ip) < ihl + 8:   # protocol 17 == UDP
             return None
+        src = ip[12:16]
         udp = ip[ihl:]
     elif version == 6:
         if len(ip) < 40 or ip[6] != 17:         # next-header 17 == UDP (no ext hdrs)
             return None
+        src = ip[8:24]
         udp = ip[40:]
     else:
         return None
@@ -3283,7 +3706,20 @@ def _udp_ports_and_payload_from_ip(ip: bytes) -> "Optional[tuple[int, int, bytes
         return None
     src_port = int.from_bytes(udp[0:2], "big")
     dst_port = int.from_bytes(udp[2:4], "big")
-    return src_port, dst_port, udp[8:]
+    return src, src_port, dst_port, udp[8:]
+
+
+def _udp_ports_and_payload_from_ip(ip: bytes) -> "Optional[tuple[int, int, bytes]]":
+    """Return ``(src_port, dst_port, payload)`` for an IPv4/IPv6 UDP datagram,
+    else None.
+
+    Split out of :func:`_udp_payload_from_ip` so a caller can learn
+    WHICH port a datagram used without a second parse. The port-filtering
+    wrapper below preserves the original contract for every existing caller;
+    the port census is the only consumer that needs the ports themselves.
+    """
+    got = _udp_addrs_and_payload_from_ip(ip)
+    return None if got is None else got[1:]
 
 
 def _udp_payload_from_ip(ip: bytes, port: Optional[int]) -> Optional[bytes]:
@@ -3302,6 +3738,15 @@ def _udp_ports_and_payload_from_link(linktype: int,
                                      frame: bytes) -> "Optional[tuple[int, int, bytes]]":
     """Strip the link layer down to the IP packet, then extract
     ``(src_port, dst_port, payload)``. None for non-IP / non-UDP frames."""
+    got = _udp_addrs_and_payload_from_link(linktype, frame)
+    return None if got is None else got[1:]
+
+
+def _udp_addrs_and_payload_from_link(linktype: int,
+                                     frame: bytes) -> "Optional[tuple[bytes, int, int, bytes]]":
+    """Strip the link layer down to the IP packet, then extract
+    ``(src_addr, src_port, dst_port, payload)``. None for non-IP /
+    non-UDP frames."""
     if linktype == _LINKTYPE_ETHERNET:
         if len(frame) < 14:
             return None
@@ -3314,13 +3759,13 @@ def _udp_ports_and_payload_from_link(linktype: int,
         ip = frame[off + 2:]
         if ethertype not in (0x0800, 0x86DD):
             return None
-        return _udp_ports_and_payload_from_ip(ip)
+        return _udp_addrs_and_payload_from_ip(ip)
     if linktype == _LINKTYPE_LINUX_SLL:
-        return _udp_ports_and_payload_from_ip(frame[16:]) if len(frame) >= 16 else None
+        return _udp_addrs_and_payload_from_ip(frame[16:]) if len(frame) >= 16 else None
     if linktype == _LINKTYPE_LINUX_SLL2:
-        return _udp_ports_and_payload_from_ip(frame[20:]) if len(frame) >= 20 else None
+        return _udp_addrs_and_payload_from_ip(frame[20:]) if len(frame) >= 20 else None
     if linktype == _LINKTYPE_RAW:
-        return _udp_ports_and_payload_from_ip(frame)
+        return _udp_addrs_and_payload_from_ip(frame)
     return None
 
 
@@ -3351,7 +3796,7 @@ def _pcapng_tsresol_to_ns(raw: int) -> int:
 
 
 def iter_pcapng_udp_payloads(path: str, port: Optional[int] = None, *,
-                             with_ports: bool = False):
+                             with_ports: bool = False, with_src_addr: bool = False):
     """Yield ``(wire_ts_ns, udp_payload)`` for every UDP datagram in a pcapng file.
 
     Walks Section Header / Interface Description / Enhanced Packet blocks
@@ -3400,18 +3845,21 @@ def iter_pcapng_udp_payloads(path: str, port: Optional[int] = None, *,
                 frame = body[20:20 + cap_len]
                 ns_per_unit = ns_per_unit_by_if[if_id] if if_id < len(ns_per_unit_by_if) else 1000
                 linktype = linktype_by_if[if_id] if if_id < len(linktype_by_if) else 101
-                got = _udp_ports_and_payload_from_link(linktype, frame)
+                got = _udp_addrs_and_payload_from_link(linktype, frame)
                 if got is None:
                     continue
-                src_port, dst_port, payload = got
+                src_addr, src_port, dst_port, payload = got
                 if port is not None and port not in (src_port, dst_port):
                     continue
                 ts = ts_units * ns_per_unit
-                yield (ts, src_port, dst_port, payload) if with_ports else (ts, payload)
+                if with_src_addr:
+                    yield (ts, src_addr, src_port, dst_port, payload)
+                else:
+                    yield (ts, src_port, dst_port, payload) if with_ports else (ts, payload)
 
 
 def iter_pcap_udp_payloads(path: str, port: Optional[int] = None, *,
-                           with_ports: bool = False):
+                           with_ports: bool = False, with_src_addr: bool = False):
     """Yield (wire_ts_ns, payload) tuples for every UDP datagram in a classic-pcap file
     (optionally filtered to ``port`` on either src or dst).
 
@@ -3452,35 +3900,45 @@ def iter_pcap_udp_payloads(path: str, port: Optional[int] = None, *,
             frame = fh.read(incl_len)
             if len(frame) < incl_len:
                 break  # truncated final record
-            got = _udp_ports_and_payload_from_link(linktype, frame)
+            got = _udp_addrs_and_payload_from_link(linktype, frame)
             if got is None:
                 continue
-            src_port, dst_port, payload = got
+            src_addr, src_port, dst_port, payload = got
             if port is not None and port not in (src_port, dst_port):
                 continue
-            yield ((wire_ts_ns, src_port, dst_port, payload) if with_ports
-                   else (wire_ts_ns, payload))
+            if with_src_addr:
+                yield (wire_ts_ns, src_addr, src_port, dst_port, payload)
+            else:
+                yield ((wire_ts_ns, src_port, dst_port, payload) if with_ports
+                       else (wire_ts_ns, payload))
 
 
 _PCAPNG_MAGIC = struct.pack("<I", 0x0A0D0D0A)  # b"\x0a\x0d\x0d\x0a"
 
 
-def _sniff_and_dispatch(real_path: str, port, with_ports: bool = False):
+def _sniff_and_dispatch(real_path: str, port, with_ports: bool = False,
+                        with_src_addr: bool = False):
     """Sniff the container format by magic and dispatch to the appropriate reader."""
     with open(real_path, "rb") as fh:
         magic = fh.read(4)
     if magic == _PCAPNG_MAGIC:
-        yield from iter_pcapng_udp_payloads(real_path, port, with_ports=with_ports)
+        yield from iter_pcapng_udp_payloads(real_path, port, with_ports=with_ports,
+                                            with_src_addr=with_src_addr)
     elif magic in (_PCAP_MAGIC_LE, _PCAP_MAGIC_BE, _PCAP_MAGIC_LE_NS, _PCAP_MAGIC_BE_NS):
-        yield from iter_pcap_udp_payloads(real_path, port, with_ports=with_ports)
+        yield from iter_pcap_udp_payloads(real_path, port, with_ports=with_ports,
+                                          with_src_addr=with_src_addr)
     else:
         raise ValueError(f"{real_path}: unrecognized container magic {magic.hex()}")
 
 
 def iter_udp_payloads(path: str, port: Optional[int] = None, *,
                       scratch_dir: Optional[str] = None,
-                      with_ports: bool = False):
+                      with_ports: bool = False, with_src_addr: bool = False):
     """Yield ``(wire_ts_ns, udp_payload)`` from a pcap/pcapng, optionally ``.zst``.
+
+    ``with_ports`` yields ``(ts, src_port, dst_port, payload)``;
+    ``with_src_addr`` yields ``(ts, src_addr, src_port, dst_port, payload)``
+    with ``src_addr`` the raw 4/16-byte IP source address.
 
     Sniffs the container by magic (after any zstd layer), so the extension is
     advisory. This is the single container-I/O entry point the streaming DIAG
@@ -3504,9 +3962,9 @@ def iter_udp_payloads(path: str, port: Optional[int] = None, *,
             with open(path, "rb") as fh:
                 zstd.ZstdDecompressor().copy_stream(fh, tmp)
             tmp.flush()
-            yield from _sniff_and_dispatch(tmp.name, port, with_ports)
+            yield from _sniff_and_dispatch(tmp.name, port, with_ports, with_src_addr)
     else:
-        yield from _sniff_and_dispatch(path, port, with_ports)
+        yield from _sniff_and_dispatch(path, port, with_ports, with_src_addr)
 
 
 def pcap_replay_available() -> bool:
@@ -3812,10 +4270,67 @@ class NmeaSidecar:
         print(f"diaggulp[nmea]: {msg}", file=sys.stderr)
 
 
+def _device_url_error(device: Optional[str]) -> Optional[str]:
+    """Usage error for a URL-shaped positional ``device``, else ``None``.
+
+    The positional is a serial device path only. A ``tcp://host:port`` there
+    used to reach ``os.open()`` and die with ``FileNotFoundError``; name the
+    transport flags instead. No URL is guessed into a transport, because
+    ``tcp`` (we listen) and ``tcp-connect`` (we dial) are both plausible.
+    """
+    if not device or "://" not in device:
+        return None
+    scheme, _, rest = device.partition("://")
+    host, _, port = rest.rpartition(":")
+    if not (host and port.isdigit()):
+        host, port = rest or "HOST", "PORT"
+    hint = {
+        "tcp": (f"--transport tcp-connect --host {host} --port {port}  "
+                f"(dial a device that listens), or --transport tcp --port {port}  "
+                f"(listen for diag_socket_log)"),
+        "udp": f"--transport udp-listen --port {port}  (or --transport udp)",
+    }.get(scheme.lower(), "--transport {tcp,tcp-connect,udp,udp-listen} "
+                          "--host HOST --port PORT")
+    return (f"the positional device is a serial path, not a URL: {device!r}. "
+            f"For a network transport use {hint}.")
+
+
+#: Arms that ``--no-qsh-enable`` clears along with the metrics arm.
+NO_QSH_ENABLE_ALSO_CLEARS = ("qsh_trace",)
+
+
+class _QshEnableAction(argparse.BooleanOptionalAction):
+    """``--qsh-enable`` / ``--no-qsh-enable``.
+
+    ``--no-qsh-enable`` reads as "no QSH", so it also clears the 0x9D trace arm
+    (:data:`NO_QSH_ENABLE_ALSO_CLEARS`). It does so *at its own position*, so
+    argparse's last-occurrence order still holds: a later ``--qsh-trace``
+    re-arms the trace alone, and a policy ``--qsh-trace`` emitted before an
+    operator's ``--no-qsh-enable`` loses to it. ``--qsh-enable`` re-arms the
+    metrics only, never the trace.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, values, option_string)
+        if option_string and option_string.startswith("--no-"):
+            for dest in NO_QSH_ENABLE_ALSO_CLEARS:
+                setattr(namespace, dest, False)
+
+
+def _capture_preset_names() -> list[str]:
+    try:
+        from diagmunge.presets import CAPTURE_PRESETS  # noqa: PLC0415
+    except ImportError:  # an older diagmunge: no capture presets to offer
+        return []
+    return list(CAPTURE_PRESETS)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build the CLI parser. Split out of main() so tests can pin flag defaults."""
+    # No hard-coded prog: argparse takes basename(argv[0]), so --help says
+    # ``diaggulp`` for the installed console script and ``diaggulp.py`` in a
+    # source checkout.
     parser = argparse.ArgumentParser(
-        prog="diaggulp.py",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -3863,6 +4378,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="libusb transport: DIAG interface number. Default: "
              "auto-detect by probing candidate vendor interfaces with "
              "DIAG_VERNO_F, best-ranked first (M3100 = 3, WNC 81UMV91M21 = 4).",
+    )
+    parser.add_argument(
+        "--usb-serial", default=None, metavar="SERIAL",
+        help="libusb transport: iSerial of the unit to open when "
+             "several share the VID:PID (e.g. three Inseego 05c6:90b6 units "
+             "on one host). Required then: an ambiguous match is refused.",
+    )
+    parser.add_argument(
+        "--usb-path", default=None, metavar="BUS-PORTS",
+        help="libusb transport: USB port path of the unit (sysfs name, e.g. "
+             "1-1.4.4), for units that also share an iSerial (two Alcatel "
+             "MW41TMs both report 1234567890ABCDE). A shared serial is refused.",
     )
     parser.add_argument(
         "--usb-no-probe", action="store_true",
@@ -3990,6 +4517,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "Ignored under --no-mask.",
     )
     parser.add_argument(
+        "--skip-unsupported-log-codes", action="store_true",
+        help="With --log-code: drop (with a warning) any code the modem's log "
+             "ranges do not include, instead of refusing the capture; still "
+             "refuses when none are left. For one code list across many modems, "
+             "e.g. NR5G codes on an LTE-only part.",
+    )
+    parser.add_argument(
         "--decode", action="append", default=None, type=_parse_int_arg,
         metavar="0xXXXX",
         help="LIVE DECODE: decode this log code inline as frames arrive "
@@ -4036,13 +4570,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "extractor / decoder.",
     )
     parser.add_argument(
-        "--qsh-enable", action=argparse.BooleanOptionalAction, default=True,
+        "--qsh-enable", action=_QshEnableAction, default=True,
         help="Globally enable QSH (Subsystem Health) metrics for the "
              "capture (0x9002 global enable). Adds the QSH-*metrics* "
              "flavor; NOTE this is NOT the 0x9D enabler (see --qsh-trace). "
              "DEFAULT: ON. Non-fatal: pre-SDX parts (MDM9607) return 0x13 BAD_CMD "
              "and are skipped cleanly. Pass --no-qsh-enable to skip (targeted "
-             "captures / saturation control).",
+             "captures / saturation control); it also leaves the 0x9D trace off "
+             "(implies --no-qsh-trace). For metrics off with the trace "
+             "on, pass --no-qsh-enable --qsh-trace (in that order).",
     )
     parser.add_argument(
         "--qsh-trace", action=argparse.BooleanOptionalAction, default=True,
@@ -4054,7 +4590,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "metrics). DEFAULT: ON. Non-fatal: "
              "SDX20 dispatches it but returns status 2 with no 0x9D; pre-QSH "
              "parts 0x13 BAD_CMD — both skipped cleanly. Pass --no-qsh-trace "
-             "to skip (targeted captures / saturation).",
+             "to skip (targeted captures / saturation). --no-qsh-enable also "
+             "leaves the 0x9D trace off; a LATER --qsh-trace re-arms it "
+             "(--no-qsh-enable --qsh-trace = trace only).",
     )
     parser.add_argument(
         "--qsh-profile", default=QSH_TRACE_DEFAULT_PROFILE,
@@ -4134,6 +4672,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "make F3 flow on SDX55.",
     )
     parser.add_argument(
+        "--capture-preset", default=None, metavar="NAME",
+        choices=sorted(_capture_preset_names()),
+        help="Arm a named capture preset from diagmunge.presets "
+             "(everything, signalling, signalling_f3, debug, gnss): its log "
+             "codes and whether F3 / QSH trace / QSH enable are on. Expanded in "
+             "place, so options after it still apply.",
+    )
+    parser.add_argument(
         "--ext-msg-f3-preset", default=None, choices=sorted(_F3_PRESETS),
         help="Arm F3 for a curated, GROUNDED set of subsystem ids by name, "
              "instead of hand-listing --ext-msg-f3-ss. 'ml1' arms LTE/NR ML1 + "
@@ -4194,6 +4740,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "left alone. Use the two together for a one-shot capture.",
     )
     parser.add_argument(
+        "--report-json", metavar="PATH", default=None,
+        help="On exit, write a JSON report of what the teardown disarmed and "
+             "whether each disarm was verified on the stream (F3 restore, QSH "
+             "trace/metrics, log mask + events), for a caller that does not "
+             "read stderr. Written by the same teardown SIGTERM takes, so a "
+             "capture stopped by a signal still writes it; a SIGKILL does not "
+             ".",
+    )
+    parser.add_argument(
         "--restore-f3-mask-on-exit", action="store_true",
         help="On exit, put the modem's F3 runtime mask back to the value that "
              "was there BEFORE this run armed it, and verify by reading it back "
@@ -4233,9 +4788,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "backoff on a transport error or no reply, for up to SECONDS before "
              "the first real request (default 0 = off). For a capture started "
              "right after a modem (re)enumerates, where the tty exists before "
-             "the DIAG function answers. This is a plain probe; the "
-             "LM960A18 is only known to answer VERNO over the telit-quirk "
-             "pumped path, so it may not work there.",
+             "the DIAG function answers. This is a plain (unpumped) "
+             "probe; an LM960A18 (fw 32.01.110) answered it on the first "
+             "attempt in 3 of 3 runs on an already-enumerated port, and right "
+             "after an AT#REBOOT re-enumeration it answered on the first probe "
+             "once the tty reappeared; started while the node was absent, it "
+             "retried through FileNotFoundError and armed with no missed "
+             "SET_MASK ack.",
     )
     quirk_group = parser.add_mutually_exclusive_group()
     quirk_group.add_argument(
@@ -4485,7 +5044,11 @@ def _apply_passive_transport_policy(args) -> bool:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_arg_parser()
+    argv = expand_capture_preset(list(sys.argv[1:] if argv is None else argv))
     args = parser.parse_args(argv)
+    url_err = _device_url_error(args.device)
+    if url_err:
+        parser.error(url_err)
     # --passive is decided before any transport opens: a usage error must not
     # touch the device.
     passive_err = _apply_passive_flag(args)
@@ -4692,7 +5255,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         client = DiagClient.from_libusb(
             args.usb_vid, args.usb_pid,
             iface=args.usb_iface, ep_in=args.usb_ep_in, ep_out=args.usb_ep_out,
-            probe=not args.usb_no_probe)
+            probe=not args.usb_no_probe, serial=args.usb_serial,
+            path=args.usb_path)
     else:
         print(f"error: unknown transport {args.transport}", file=sys.stderr)
         return 2
@@ -4854,15 +5418,37 @@ def main(argv: Optional[list[str]] = None) -> int:
                             file=sys.stderr,
                         )
                     if narrow_codes:
-                        _build_narrow_mask_telit(client, narrow_codes)
+                        _build_narrow_mask_telit(
+                            client, narrow_codes,
+                            skip_unsupported=args.skip_unsupported_log_codes)
                     else:
                         _build_all_logs_mask_telit(client)
                 elif narrow_codes:
-                    _build_narrow_mask(client, narrow_codes)
+                    _build_narrow_mask(
+                        client, narrow_codes,
+                        skip_unsupported=args.skip_unsupported_log_codes)
                 else:
                     _build_all_logs_mask(client)
                 last_exc = None
                 break
+            except ValueError as exc:
+                # A requested code the modem does not advertise. Not a
+                # transient handshake fault, so no retry and no "continue
+                # without mask" fallback. Nothing was armed yet (the masks are
+                # all computed before the first SET_MASK). Close the client so
+                # a libusb transport releases the interface and re-attaches
+                # the kernel driver it detached; escaping main()
+                # without it left the DIAG tty gone until a manual sysfs bind.
+                print(f"error: {exc}", file=sys.stderr)
+                print(
+                    "hint: pass --skip-unsupported-log-codes to drop codes "
+                    "this modem does not advertise and arm the rest",
+                    file=sys.stderr,
+                )
+                for _sig, _handler in _handlers_before_setup.items():
+                    signal.signal(_sig, _handler)
+                client.close()
+                return 2
             except RuntimeError as exc:
                 last_exc = exc
                 print(
@@ -4912,10 +5498,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Arm QSH last (additive; self-tolerant of unsupported parts).
     # Like the F3 pre-arm reading, only the FIRST arm decides the exit disarm.
     qsh_armed_here = False
+    qsh_metrics_armed_here = False
     if args.qsh_trace:
         qsh_armed_here = _enable_qsh_trace(client, qsh_plan)  # 0x9D enabler
     if args.qsh_enable:
-        _enable_qsh_metrics(client)    # the 0x9002 QSH-metrics flavor
+        # the 0x9002 QSH-metrics flavor; latches too, so the exit disarm owes it
+        qsh_metrics_armed_here = _enable_qsh_metrics(client)
     event_mask_record: Optional[dict] = None
     if args.events_enable:
         _enable_events(client)
@@ -5030,7 +5618,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             # slurp() catches and retries the re-open on the next threshold)
             if narrow_codes:
                 (_build_narrow_mask_telit if args.telit_quirk
-                 else _build_narrow_mask)(newc, narrow_codes)
+                 else _build_narrow_mask)(
+                    newc, narrow_codes,
+                    skip_unsupported=args.skip_unsupported_log_codes)
             else:
                 (_build_all_logs_mask_telit if args.telit_quirk
                  else _build_all_logs_mask)(newc)
@@ -5192,6 +5782,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         # a port streaming to nobody, so nothing may cut them short.
         _stderr_before_teardown = sys.stderr
         _handlers_before_teardown = _shield_teardown(_deferred_signals)
+        # --report-json: what the teardown below disarmed, and whether
+        # each disarm was verified, for a caller that is not reading stderr.
+        teardown_report: dict = {
+            "version": 1, "tool": "diaggulp",
+            "requested": {
+                "f3_restore": bool(getattr(args, "restore_f3_mask_on_exit", False)),
+                "qsh_disarm": bool(getattr(args, "disarm_qsh_on_exit", False)),
+                "logs_disarm": bool(getattr(args, "disarm_logs_on_exit", False)),
+            },
+            "f3": None, "qsh": None, "logs": None,
+        }
         # --- Stop live decode side-thread + close its sink ---
         if live_decoder is not None:
             live_decoder.stop()
@@ -5228,6 +5829,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         # was logged unconditionally at arm time either way.
         if getattr(args, "restore_f3_mask_on_exit", False):
             if f3_pre_arm_mask is None:
+                teardown_report["f3"] = {"verdict": "nothing-to-restore"}
                 print(
                     "diaggulp: --restore-f3-mask-on-exit was requested but the "
                     "pre-arm F3 runtime mask was never read (no arm happened, or "
@@ -5236,8 +5838,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
             else:
                 try:
-                    restore_ext_msg_rt_mask(client, f3_pre_arm_mask)
+                    ok = restore_ext_msg_rt_mask(client, f3_pre_arm_mask)
+                    teardown_report["f3"] = {"verdict": "verified" if ok else "not-verified"}
                 except Exception as exc:      # teardown must never raise
+                    teardown_report["f3"] = {"verdict": "error", "error": str(exc)}
                     print(
                         f"diaggulp: ⚠️ F3 runtime-mask restore raised ({exc}); "
                         "the modem is left at the armed mask",
@@ -5248,35 +5852,28 @@ def main(argv: Optional[list[str]] = None) -> int:
         # Opt-in for the same reason as the F3 restore: a run meant to leave the
         # modem armed for a following passive tap must not be disarmed silently.
         if getattr(args, "disarm_qsh_on_exit", False):
-            if not qsh_armed_here:
-                print(
-                    "diaggulp: --disarm-qsh-on-exit was requested but this run "
-                    "did not arm QSH trace (--no-qsh-trace, a passive transport, "
-                    "or a non-zero arm status) — leaving the maskset alone",
-                    file=sys.stderr,
-                )
-            else:
-                try:
-                    _disarm_qsh_trace(client)
-                except Exception as exc:      # teardown must never raise
-                    print(
-                        f"diaggulp: ⚠️ QSH-trace disarm raised ({exc}); the "
-                        "maskset is left armed",
-                        file=sys.stderr,
-                    )
+            qsh_verdict = _qsh_exit_disarm(
+                client, trace_armed=qsh_armed_here,
+                metrics_armed=qsh_metrics_armed_here)
+            teardown_report["qsh"] = dict(qsh_verdict)
+            print(f"diaggulp: QSH exit disarm verdict: trace={qsh_verdict['trace']} "
+                  f"metrics={qsh_verdict['metrics']}",
+                  file=sys.stderr)
 
         # --- Opt-in log-mask + event-reporting disarm ---
         # Last, so the F3 / QSH windows above still see whatever they measure.
         # Opt-in for the same reason as both of those.
         if getattr(args, "disarm_logs_on_exit", False):
             if passive:
+                teardown_report["logs"] = {"verdict": "passive-transport"}
                 print(
                     "diaggulp: --disarm-logs-on-exit ignored on passive transport "
                     f"{args.transport} (no writable command path)",
                     file=sys.stderr,
                 )
             else:
-                _disarm_logs_and_events(client, telit_quirk=bool(args.telit_quirk))
+                teardown_report["logs"] = _disarm_logs_and_events(
+                    client, telit_quirk=bool(args.telit_quirk))
 
         if writer is not None:
             writer.close()
@@ -5351,6 +5948,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"diaggulp: {len(_deferred_signals)} stop signal(s) arrived "
                   f"during teardown and were held until the disarms finished "
                   f"", file=sys.stderr)
+        if getattr(args, "report_json", None):
+            teardown_report["deferred_signals"] = len(_deferred_signals)
+            teardown_report["stop_reason"] = (stop_info or {}).get("reason")
+            _write_report_json(args.report_json, teardown_report)
         sys.stderr = _stderr_before_teardown
         for _sig, _handler in _handlers_before_teardown.items():
             signal.signal(_sig, _handler)

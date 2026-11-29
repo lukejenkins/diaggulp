@@ -34,8 +34,8 @@ The base install needs `diagmunge` (the DIAG transport) and `zstandard`, both
 pulled from PyPI. The `serial` and `decode` extras add `pyserial` and
 `diaggrok`, imported only when used. `--pcap` replay of a capture file needs
 the `decode` extra, for diaggrok's HDLC framer. Each PyPI version is the same
-code as the GitHub tag of the same number (`diaggulp==2026.11.8` is tag
-`v2026.11.8`).
+code as the GitHub tag of the same number (`diaggulp==2026.11.28` is tag
+`v2026.11.28`).
 
 ## Usage
 
@@ -55,6 +55,62 @@ diaggulp /dev/ttyUSB0 -o capture.dlf --pcap-out live.pcap
 
 Run `diaggulp --help` for the full option set (transport selection, mask
 scope, inline decode, live pcap, NMEA sidecar, and more).
+
+When a capture arms things on the modem (the log mask, event reporting, F3
+messages, QSH trace), you can have diaggulp turn them off again on exit and
+check that the stream really went quiet. `--report-json PATH` writes the
+result of those checks as JSON for a program that does not read stderr:
+
+```
+diaggulp /dev/ttyUSB0 -o capture.dlf --disarm-logs-on-exit --report-json report.json
+```
+
+## Use from Python
+
+A program (a script, a screen, a GUI) can start a capture, watch it and stop
+it without running the command line itself:
+
+```python
+from diaggulp import Capture, start_capture
+
+cap = start_capture("/dev/ttyUSB0", "capture.dlf", state_path="capture.state.json")
+st = cap.status()          # running, bytes, rate (bytes/s), last_data_s
+print(st.running, st.bytes)
+
+# Later, even from another process:
+cap = Capture.load("capture.state.json")
+result = cap.stop(timeout=30, on_progress=lambda done, total, line: print(line))
+print(result["stopped"], result["killed"], result["report"])
+```
+
+`start_capture()` runs diaggulp as its own process, so the capture keeps
+going if your program exits. `Capture.load()` finds it again from the state
+file. `preset=` names a capture preset from `diagmunge.presets`, and `args=`
+takes any other diaggulp options. By default (`disarm=True`) the capture
+turns off on exit what it turned on, and checks that it did.
+
+`stop()` sends SIGTERM and waits for that cleanup. If the capture has not
+exited after `timeout` seconds it is killed, `killed` is `True`, `report` is
+`None`, and the modem may still be logging. Otherwise `report` is the
+`--report-json` content.
+
+The log mask and event reporting are checked on the stream, under
+`report["logs"]["log"]` and `report["logs"]["events"]`, each with a
+`verdict`:
+
+| verdict | meaning |
+|---|---|
+| `verified` | frames were flowing before the disarm and none after it |
+| `unverified` | the disarm was sent, but nothing was flowing before it, so the check could not prove anything |
+| `still-flowing` | frames still arrive after the disarm: the modem is left armed, and every later reader of the port gets them |
+| `unknown` | the port closed before the check could finish |
+
+On a network transport that only listens, `report["logs"]` is
+`{"verdict": "passive-transport"}`: nothing was armed, so nothing is checked.
+The QSH trace (`report["qsh"]["trace"]`) uses `verified` and `unverified` in
+the same sense. The F3 restore (`report["f3"]["verdict"]`) is `verified`,
+`not-verified` or `nothing-to-restore`. `report["requested"]` records which
+cleanups were asked for, so a missing section means it was not requested.
 
 ## Output & interoperability
 

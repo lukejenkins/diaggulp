@@ -1,6 +1,6 @@
 [project]
 name = "diaggulp"
-version = "2026.11.8.post1"
+version = "2026.11.28"
 description = "Low-CPU host-side Qualcomm DIAG capture — arms the log mask and pumps raw HDLC"
 license = "Apache-2.0"
 requires-python = ">=3.11"
@@ -32,7 +32,7 @@ classifiers = [
 # zstandard: diaggulp.py imports it at module scope (the .zst container
 # reader), so it is a hard dependency, not an extra.
 dependencies = [
-    "diagmunge>=2026.11.8",
+    "diagmunge>=2026.11.28",
     "zstandard",
 ]
 
@@ -45,7 +45,7 @@ serial = ["pyserial"]
 # `pip install diaggulp` gives capture with zero diaggrok on the wheel;
 # `pip install diaggulp[decode]` wires the published decoder.
 # Floored at the verified diaggrok release, as for diagmunge above.
-decode = ["diaggrok>=2026.11.8"]
+decode = ["diaggrok>=2026.11.28"]
 
 [project.scripts]
 diaggulp = "diaggulp:main"
