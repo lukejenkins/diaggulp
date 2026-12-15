@@ -23,8 +23,9 @@ import pytest
 
 # The test dir's parent holds diaggulp.py in-tree (tools/) and in the carve (root).
 TOOLS = Path(__file__).resolve().parents[1]
+from _diaggulp_path import DIAGGULP_PY  # noqa: E402  (the tree's, else the installed one)
 _SPEC = importlib.util.spec_from_file_location(
-    "diaggulp_4519", str(TOOLS / "diaggulp.py")
+    "diaggulp_4519", DIAGGULP_PY
 )
 diaggulp = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(diaggulp)

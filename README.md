@@ -6,19 +6,10 @@ Low-CPU, host-side **Qualcomm DIAG capture**. diaggulp arms the DIAG log
 mask and streams the raw HDLC bytes the modem emits straight to a file or
 stdout, over USB serial, TCP, or UDP, with minimal host CPU.
 
-## Acknowledgements & prior art
-
-Host-side Qualcomm DIAG capture and decoding was pioneered by projects like
-**QCSuper** and **SCAT**. They reverse-engineered and documented this
-protocol over many years, and they remain the reference implementations;
-diaggulp follows the trail they blazed, and owes them a great deal.
-
-diaggulp is not a replacement for them. It deliberately does one small
-thing, the *capture* step, with a low-CPU implementation and an Apache-2.0
-license that makes it easy to embed in permissively-licensed pipelines. That
-is simply a different set of tradeoffs, not a judgment on theirs. Because the
-output is the same HDLC-framed DIAG stream those tools already understand,
-diaggulp is built to **compose** with them, not compete.
+diaggulp deliberately does one small thing, the *capture* step, with a
+low-CPU implementation and an Apache-2.0 license that makes it easy to embed
+in permissively-licensed pipelines. Its output is the plain HDLC-framed DIAG
+stream, so it composes with existing host-side decoders.
 
 ## Install
 
@@ -112,12 +103,25 @@ the same sense. The F3 restore (`report["f3"]["verdict"]`) is `verified`,
 `not-verified` or `nothing-to-restore`. `report["requested"]` records which
 cleanups were asked for, so a missing section means it was not requested.
 
+A modem that stops answering can leave a cleanup command unsent forever, so
+the cleanups run under a time limit, `--exit-timeout` (default 60 seconds; 0
+turns it off). A third stop signal (SIGINT, SIGTERM or SIGHUP) ends them at
+once. Either way diaggulp skips the cleanups that are left, so the modem may
+stay armed, still closes the output, and exits with status 4. The report then
+has `report["stop_reason"]` = `exit-path-timeout` and
+`report["exit_path"]` = `{"reason", "step", "budget_s"}`, where `step` is the
+cleanup that did not finish (`post-anchor`, `f3-restore`, `qsh-disarm` or
+`logs-disarm`) and `reason` is `exit-path-timeout` or `repeated-stop`.
+`report["capture_stop_reason"]` always says why the capture itself ended
+(`deadline`, `signal`, `eof` or `broken_pipe`). Otherwise `exit_path` is
+`null` and `stop_reason` is the same as `capture_stop_reason`.
+
 ## Output & interoperability
 
 The output is the raw, `0x7E`-delimited HDLC frame stream exactly as the
 modem emits it, not a re-framed record format. Point any DIAG consumer that
-accepts a raw HDLC/DLF byte stream at it (for example QCSuper's `--dlf`
-input, SCAT, or the `diaggrok` decoders).
+accepts a raw HDLC byte stream at it (for example the `diaggrok` decoders or
+another existing host-side decoder).
 
 For a Wireshark-ready view, `--pcap-out PATH` writes a GSMTAP pcap (LTE
 RRC/NAS on UDP/4729) live while capturing, alongside a sibling `.nr.pcap`

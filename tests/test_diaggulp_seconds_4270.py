@@ -42,8 +42,9 @@ import pytest
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 
+from _diaggulp_path import DIAGGULP_PY  # noqa: E402  (the tree's, else the installed one)
 _SPEC = importlib.util.spec_from_file_location(
-    "diaggulp_4270", str(TOOLS / "diaggulp.py")
+    "diaggulp_4270", DIAGGULP_PY
 )
 diaggulp = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(diaggulp)

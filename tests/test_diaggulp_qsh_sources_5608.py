@@ -22,8 +22,9 @@ sys.path.insert(0, TOOLS)
 from diagmunge.diag_cmd import build_qsh_trace_maskset_set  # noqa: E402
 from diagmunge.qsh_maskset import bundled_maskset, sweep_pairs  # noqa: E402
 
+from _diaggulp_path import DIAGGULP_PY  # noqa: E402  (the tree's, else the installed one)
 _SPEC = importlib.util.spec_from_file_location(
-    "diaggulp_5608", os.path.join(TOOLS, "diaggulp.py"))
+    "diaggulp_5608", DIAGGULP_PY)
 diaggulp = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(diaggulp)
 
@@ -137,7 +138,7 @@ from diagmunge.qsh_maskset import union_maskset
 
 def _run_public(body):
     code = _PUBLIC.format(tools=TOOLS, repo=REPO,
-                          path=os.path.join(TOOLS, "diaggulp.py"), body=body)
+                          path=DIAGGULP_PY, body=body)
     return subprocess.run([sys.executable, "-c", code],
                           capture_output=True, text=True, timeout=120)
 
@@ -197,7 +198,7 @@ print("PARSED", a.qsh_sweep)
 
 def test_diaggulp_runs_without_the_peer_guard_when_it_is_not_shipped(tmp_path):
     lone = tmp_path / "diaggulp.py"
-    lone.write_bytes(open(os.path.join(TOOLS, "diaggulp.py"), "rb").read())
+    lone.write_bytes(open(DIAGGULP_PY, "rb").read())
     r = subprocess.run(
         [sys.executable, "-c", _NO_REGISTRY.format(repo=REPO, path=str(lone))],
         capture_output=True, text=True, timeout=120)
@@ -210,7 +211,7 @@ def test_a_shipped_but_unimportable_peer_guard_fails_closed():
         pytest.skip("this tree does not ship the peer guard")
     r = subprocess.run(
         [sys.executable, "-c", _NO_REGISTRY.format(
-            repo=REPO, path=os.path.join(TOOLS, "diaggulp.py"))],
+            repo=REPO, path=DIAGGULP_PY)],
         capture_output=True, text=True, timeout=120)
     assert r.returncode != 0
     assert "modem_registry" in r.stderr

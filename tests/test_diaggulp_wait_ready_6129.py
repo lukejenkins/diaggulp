@@ -29,13 +29,21 @@ import pytest
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 
+from _diaggulp_path import DIAGGULP_PY  # noqa: E402  (the tree's, else the installed one)
 _SPEC = importlib.util.spec_from_file_location(
-    "diaggulp_6129", str(TOOLS / "diaggulp.py")
+    "diaggulp_6129", DIAGGULP_PY
 )
 diaggulp = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(diaggulp)
 
 serial = pytest.importorskip("serial")
+# importorskip accepts whatever sys.modules holds. Without pyserial, sibling
+# tests (test_diaggulp.py, test_diaggulp_nmea.py, …) plant a MagicMock there,
+# and these tests then fail on `pytest.raises(<MagicMock>)` instead of skipping.
+if not (isinstance(getattr(serial, "SerialException", None), type)
+        and issubclass(serial.SerialException, BaseException)):
+    pytest.skip("pyserial is not installed (`serial` is a sibling test's stub)",
+                allow_module_level=True)
 
 _INCIDENT = ("device reports readiness to read but returned no data (device "
              "disconnected or multiple access on port?)")

@@ -21,7 +21,8 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 
-_SPEC = importlib.util.spec_from_file_location("diaggulp_6426", str(TOOLS / "diaggulp.py"))
+from _diaggulp_path import DIAGGULP_PY  # noqa: E402  (the tree's, else the installed one)
+_SPEC = importlib.util.spec_from_file_location("diaggulp_6426", DIAGGULP_PY)
 d = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(d)
 
@@ -159,7 +160,7 @@ def test_anchor_frame_none_writes_no_anchors_on_rotation(monkeypatch, tmp_path):
 
 
 def test_main_no_longer_skips_anchors_for_rotation():
-    src = (TOOLS / "diaggulp.py").read_text()
+    src = Path(DIAGGULP_PY).read_text()
     assert "not yet supported with" not in src
     i = src.index("anchor_enabled = (")
     assert "writer is None" not in src[i:i + 200]

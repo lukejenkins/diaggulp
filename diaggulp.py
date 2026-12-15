@@ -7,12 +7,12 @@ diaggulp.py — low-CPU host-side DIAG capture for wardriving and bulk dumps.
 Reads raw DIAG bytes from a connected modem (USB serial, raw libusb, TCP, or
 UDP) and writes them to a file or stdout. The output is the same HDLC-framed byte
 stream the modem emits — drop it into any downstream tool that consumes
-DIAG (QCSuper's --dlf, SCAT, the diaggrok decoders, or your own parser).
+DIAG (the diaggrok decoders, another host-side decoder, or your own parser).
 
 Output format
 -------------
 
-**The output is raw HDLC, not the QCSuper DLF record format.** The default
+**The output is raw HDLC, not the DLF record format.** The default
 ``-o capture.dlf`` extension is historical; the file is a concatenation of
 0x7E-delimited HDLC frames exactly as emitted by the modem, with no
 per-record length headers, CRC envelope, or DLF metadata.
@@ -21,10 +21,10 @@ Downstream decoders must pick the matching input mode:
 
 - **raw-HDLC / binary mode with CRC validation** — the correct path for
   diaggulp output (the consumer does the HDLC framing + CRC check itself)
-- **DLF record mode** — for a true QCSuper DLF file, where per-record
+- **DLF record mode** — for a true DLF file, where per-record
   length/type headers carry the framing instead
 
-Misusing the default QCSuper DLF mode on diaggulp output yields a near-zero
+Misusing a decoder's DLF record mode on diaggulp output yields a near-zero
 parse rate (the HDLC delimiter bytes are not a valid DLF record header).
 
 Design
@@ -101,7 +101,13 @@ signal. SIGHUP (a dropped controlling shell) is wired the same way unless the
 run was started under ``nohup``. Once the teardown has started, further stop
 signals are held and a closed stderr pipe is ignored, so an impatient
 supervisor cannot cut the ``--disarm-*-on-exit`` / ``--restore-f3-mask-on-exit``
-steps short. Only SIGKILL can. A stop that arrives earlier, while the
+steps short. Two things can: the teardown's DIAG steps run
+under a hard wall-clock budget, ``--exit-timeout`` (default 60 s), and a
+**third** stop signal ends them at once. Either way the remaining DIAG steps
+are skipped (the modem may be left armed), the output and ``--report-json``
+are still written (``stop_reason: exit-path-timeout``, ``exit_path.step``
+naming the step that did not answer), and the run exits **4**. SIGKILL skips
+all of it. A stop that arrives earlier, while the
 masks are being armed or the capture is being set up, is held until setup
 ends. The read loop is then skipped and the same teardown runs, so the run
 exits 0 having captured nothing. To clear a modem that was left armed,
@@ -123,9 +129,14 @@ compose: ``--seconds`` gives the clean exit-0 in the normal case, an outer
 ⚠️ **It has been observed not to.** Once (147 MB / 403 557 records /
 170 s), the process outlived its ``timeout``
 by nine minutes and needed ``kill -9``. The capture itself was intact —
-this is a shutdown-path problem, not a data-loss one — and it has **not
-been reproduced or root-caused**. Two consequences for anything scripting
-this tool:
+this is a shutdown-path problem, not a data-loss one. **Leading cause, and
+now bounded:** an Orbic R562L5 that stalled after a successful arm
+left a ``--seconds 15`` run alive 4 min 51 s later in ``do_select``. Every
+reply wait in the teardown is bounded, but a WRITE is not: once the modem
+stops draining its OUT endpoint, pyserial's ``write()`` (no ``write_timeout``)
+waits for writability forever. ``--exit-timeout`` now cuts that off. Keep
+the outer kill backstop anyway, for anything outside the DIAG steps. Two
+consequences for anything scripting this tool:
 
 ⛔ **Use ``timeout -k``, never bare ``timeout``.** Bare ``timeout`` sends
    TERM and then waits forever for a child that doesn't die, so an
@@ -153,11 +164,9 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import errno
-import fcntl
 import json
 import os
 import queue
-import select
 import signal
 import stat
 import struct
@@ -169,6 +178,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple, Optional
 
+# POSIX-only modules: diagtui imports diaggulp as a library, and on
+# Windows neither exists. Every use below checks for ``None``.
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+try:
+    import termios
+except ImportError:  # Windows
+    termios = None  # type: ignore[assignment]
+
+#: The signals that mean "stop the capture" on this platform. SIGHUP
+#: (a dropped controlling shell) does not exist on Windows; SIGBREAK
+#: (Ctrl+Break, and what diagtui sends a capture there) exists only there.
+_STOP_SIGNALS: tuple = tuple(
+    s for s in (signal.SIGTERM, signal.SIGINT,
+                getattr(signal, "SIGHUP", None), getattr(signal, "SIGBREAK", None))
+    if s is not None)
+
 # Reuse the existing DiagClient for transport abstraction + log mask handshake
 from diagmunge import (
     DIAG_BAD_CMD_F,
@@ -178,7 +206,9 @@ from diagmunge import (
     parse_dge1_header,
     resync_frame_boundary,
 )
-from diagmunge.transport import BrokerError, log_config_reply_matches
+from diagmunge.transport import (
+    BrokerError, bad_cmd_hint, event_report_ack_matches, log_config_reply_matches, wait_readable,
+)
 from diagmunge.f3mask import (  # moved out for diaggpsd
     DIAG_EXT_MSG_CONFIG_F,
     EXT_MSG_ALL_LEVELS,
@@ -428,6 +458,10 @@ def _claim_output_fd(fd: int, path: str) -> int:
     failure than capturing unprotected, and the collision this guards is the
     second line of defence behind go_wardrive's unique output dirs.
     """
+    if fcntl is None:   # Windows: no flock; same downgrade as a lockless mount
+        print(f"WARN: {path}: no flock on this platform; concurrent-writer "
+              f"protection unavailable", file=sys.stderr)
+        return fd
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
@@ -560,7 +594,40 @@ LOG_CFG_RETRIEVE_RANGES = 1
 LOG_CFG_SET_MASK = 3
 LOG_CFG_HDR_FMT = "<3xII"               # response: 3 pad, operation, status
 LOG_CFG_SUCCESS = 0
+_LOG_CFG_OP_NAMES = {LOG_CFG_RETRIEVE_RANGES: "RETRIEVE_RANGES",
+                     LOG_CFG_SET_MASK: "SET_MASK"}
 
+
+def _log_config_reply_body(result, operation: int, what: str) -> bytes:
+    """Validate a ``_send_recv`` result for a 0x73 sub-operation; return the body.
+
+    Every failure is a ``RuntimeError`` so the caller's ``--mask-retries`` loop
+    sees it. ``_send_recv`` surfaces ``DIAG_BAD_CMD_F`` regardless of
+    ``match``, and the old ``_, resp = result`` threw that opcode away: the
+    rejected request's ECHO was then unpacked as a LOG_CONFIG header and a bare
+    ``assert`` fired. ``AssertionError`` escaped the retry loop, so a stale RX
+    prefix that a second attempt would have cleared killed the run, and
+    it read as "this part cannot narrow-mask" rather than as stale bytes.
+    """
+    from struct import unpack_from
+
+    name = _LOG_CFG_OP_NAMES.get(operation, f"op {operation}")
+    if result is None:
+        raise RuntimeError(f"Timed out waiting for the {name} reply ({what})")
+    op, resp = result
+    if op == DIAG_BAD_CMD_F:
+        raise RuntimeError(
+            f"{name} ({what}) answered DIAG_BAD_CMD_F (0x13), echo "
+            f"{resp[:12].hex()}…: {bad_cmd_hint(DIAG_LOG_CONFIG_F, resp)}")
+    if len(resp) < 11:
+        raise RuntimeError(f"{name} reply too short ({len(resp)} bytes, {what})")
+    got, status = unpack_from(LOG_CFG_HDR_FMT, resp)
+    if got != operation:
+        raise RuntimeError(
+            f"{name} reply carries sub-operation {got}, expected {operation} ({what})")
+    if status != LOG_CFG_SUCCESS:
+        raise RuntimeError(f"{name} failed for {what} (status={status})")
+    return resp
 
 
 def build_log_config_retrieve_ranges_request() -> bytes:
@@ -614,8 +681,8 @@ def _require_nonzero_log_ranges(bitsizes: "tuple[int, ...]") -> None:
 def _build_all_logs_mask(client: DiagClient) -> None:
     """Send a log mask that subscribes to EVERY log code in EVERY group.
 
-    QCSuper does this by default in its ``_fill_log_mask`` with
-    ``bit_value=1``. We replicate it here so the captured stream
+    Every item bit of every advertised log type is set to 1 (the bit layout
+    :func:`_narrow_mask_bytes` documents), so the captured stream
     contains the full DIAG surface (LTE + NR5G + GNSS + everything
     else the modem can emit).
 
@@ -632,13 +699,8 @@ def _build_all_logs_mask(client: DiagClient) -> None:
         timeout=10.0,
         match=lambda op, b: log_config_reply_matches(op, b, LOG_CFG_RETRIEVE_RANGES),
     )
-    if result is None:
-        raise RuntimeError("Timed out querying log type ranges")
-    _, resp = result
-    operation, status = unpack_from(LOG_CFG_HDR_FMT, resp)
-    assert operation == LOG_CFG_RETRIEVE_RANGES
-    if status != LOG_CFG_SUCCESS:
-        raise RuntimeError(f"RETRIEVE_RANGES failed (status={status})")
+    resp = _log_config_reply_body(result, LOG_CFG_RETRIEVE_RANGES,
+                                  "log type ranges")
 
     bitsizes = unpack_from("<16I", resp, calcsize(LOG_CFG_HDR_FMT))
     _require_nonzero_log_ranges(bitsizes)
@@ -656,16 +718,8 @@ def _build_all_logs_mask(client: DiagClient) -> None:
             timeout=10.0,
             match=lambda op, b: log_config_reply_matches(op, b, LOG_CFG_SET_MASK),
         )
-        if result is None:
-            raise RuntimeError(f"Timed out setting mask for log type 0x{log_type:x}")
-        _, resp = result
-        operation, status = unpack_from(LOG_CFG_HDR_FMT, resp)
-        if operation != LOG_CFG_SET_MASK:
-            raise RuntimeError(f"Unexpected SET_MASK response opcode {operation}")
-        if status != LOG_CFG_SUCCESS:
-            raise RuntimeError(
-                f"SET_MASK failed for log type 0x{log_type:x} (status={status})"
-            )
+        _log_config_reply_body(result, LOG_CFG_SET_MASK,
+                               f"log type 0x{log_type:x}")
 
         enabled_groups += 1
         total_codes += bitsize
@@ -686,9 +740,13 @@ def _narrow_mask_bytes(
     A DIAG log code is ``(equipment_id << 12) | item``: the top 4 bits select
     the log type (0..15, the index into ``bitsizes`` from RETRIEVE_RANGES) and
     the low 12 bits are the item index within that type. Within a type's mask,
-    item ``i`` is bit ``i % 8`` of byte ``i // 8``, LSB-first — the QCSuper
-    ``_fill_log_mask`` convention (same bit layout :func:`_build_all_logs_mask`
-    sets to all-ones).
+    item ``i`` is bit ``i % 8`` of byte ``i // 8``, LSB-first (the same bit
+    layout :func:`_build_all_logs_mask` sets to all-ones). Verified on live
+    modems by the codes they return: narrow captures armed with this encoding
+    deliver exactly the requested codes (an A/B on a Quectel EG25-G and a
+    Telit LM960A18 returned only 0x1476/0x14D8 when those two were asked
+    for); ``test_only_requested_bits_are_set_in_the_requested_type``
+    pins the encoding.
 
     Returns ``{log_type: mask_bytes}`` for EVERY log type the modem advertises
     (``bitsize > 0``), not just the requested ones: a type with no requested code
@@ -792,13 +850,8 @@ def _build_narrow_mask(client: DiagClient, log_codes: "list[int]",
         timeout=10.0,
         match=lambda op, b: log_config_reply_matches(op, b, LOG_CFG_RETRIEVE_RANGES),
     )
-    if result is None:
-        raise RuntimeError("Timed out querying log type ranges")
-    _, resp = result
-    operation, status = unpack_from(LOG_CFG_HDR_FMT, resp)
-    assert operation == LOG_CFG_RETRIEVE_RANGES
-    if status != LOG_CFG_SUCCESS:
-        raise RuntimeError(f"RETRIEVE_RANGES failed (status={status})")
+    resp = _log_config_reply_body(result, LOG_CFG_RETRIEVE_RANGES,
+                                  "log type ranges")
 
     bitsizes = unpack_from("<16I", resp, calcsize(LOG_CFG_HDR_FMT))
     if skip_unsupported:
@@ -816,16 +869,8 @@ def _build_narrow_mask(client: DiagClient, log_codes: "list[int]",
             timeout=10.0,
             match=lambda op, b: log_config_reply_matches(op, b, LOG_CFG_SET_MASK),
         )
-        if result is None:
-            raise RuntimeError(f"Timed out setting mask for log type 0x{log_type:x}")
-        _, resp = result
-        operation, status = unpack_from(LOG_CFG_HDR_FMT, resp)
-        if operation != LOG_CFG_SET_MASK:
-            raise RuntimeError(f"Unexpected SET_MASK response opcode {operation}")
-        if status != LOG_CFG_SUCCESS:
-            raise RuntimeError(
-                f"SET_MASK failed for log type 0x{log_type:x} (status={status})"
-            )
+        _log_config_reply_body(result, LOG_CFG_SET_MASK,
+                               f"log type 0x{log_type:x}")
 
     codes_str = ", ".join(f"0x{c:04X}" for c in sorted(set(log_codes)))
     subscribed = len({c >> 12 for c in set(log_codes)})
@@ -896,7 +941,7 @@ def _enable_ext_msg_f3(
     """Enable the modem's F3 debug-message (DIAG_EXT_MSG_F) runtime stream.
 
     The log mask handshake (:func:`_build_all_logs_mask`) only subscribes to
-    *log* codes — the structured 0x10 LOG_F records diaggrok/qcsuper parse.
+    *log* codes — the structured 0x10 LOG_F records diaggrok parses.
     It does **not** turn on the firmware's free-text F3 debug messages
     (``DIAG_EXT_MSG_F`` 0x79 plaintext + ``DIAG_QSR4_EXT_MSG_TERSE_F`` 0x99
     hashed). Those carry the human-readable subsystem trace — e.g. the
@@ -1333,12 +1378,15 @@ def _send_events_off(client: DiagClient) -> str:
     """EVENT_REPORT_F off. Returns ``"ok"``, ``"rejected"`` or ``"no-reply"``.
 
     The reply shares opcode 0x60 with the unsolicited event packets, so while
-    events are flowing an event can be taken for the reply. The stream census in
-    :func:`_disarm_logs_and_events` is the proof, not this return value.
+    events are flowing an event could be taken for the reply. The
+    ``event_report_ack_matches`` predicate drains event frames by length
+    . The stream census in :func:`_disarm_logs_and_events` is still the
+    proof, not this return value.
     """
     inner = build_event_report_enable(False)
     for _ in range(DISARM_ATTEMPTS):
-        res = client._send_recv(inner[0], inner[1:], timeout=5.0)
+        res = client._send_recv(inner[0], inner[1:], timeout=5.0,
+                                match=event_report_ack_matches)
         if res is not None:
             return "rejected" if res[0] == DIAG_BAD_CMD_F else "ok"
     return "no-reply"
@@ -1801,7 +1849,8 @@ class Capture:
     """A running (or finished) diaggulp capture, rebuilt from its state file.
 
     The state file is JSON: ``pid``, ``argv``, ``file``, ``log``, ``report``,
-    ``started_at``, then ``stopped_at`` / ``killed`` once stopped, plus whatever
+    ``started_at``, ``stopping_at`` when a stop is sent, then ``stopped_at`` /
+    ``killed`` once stopped, plus whatever
     ``meta`` the caller gave :func:`start_capture`. Another process can
     :meth:`load` it and stop the capture.
     """
@@ -1864,17 +1913,19 @@ class Capture:
         if not self.alive():
             return {"stopped": False, "killed": False, "report": self.report(),
                     "why": "nothing running"}
-        os.kill(pid, signal.SIGTERM)
+        # Record the stop BEFORE the signal: a reader that sees the process gone
+        # but no stopped_at yet must not take it for a capture that ended by
+        # itself.
+        self.record.update(stopping_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        self._save()
+        os.kill(pid, _SOFT_STOP)
         emit(0, int(timeout), "Stopping: turning the modem's logging back off…")
         t0 = time.monotonic()
         while time.monotonic() - t0 < timeout and self.alive():
             time.sleep(0.3)
         killed = False
         if self.alive():
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except OSError:
-                os.kill(pid, signal.SIGKILL)
+            _hard_kill(pid)
             killed = True
             emit(int(timeout), int(timeout), "⚠ diaggulp did not exit in time and was "
                  "killed: the modem may still be logging")
@@ -1885,6 +1936,29 @@ class Capture:
         self._save()
         return {"stopped": True, "killed": killed,
                 "report": None if killed else self.report()}
+
+
+#: What :meth:`Capture.stop` sends first. On Windows ``os.kill`` with
+#: SIGTERM is TerminateProcess, which would skip the disarming teardown, so it
+#: sends CTRL_BREAK_EVENT to the capture's own process group instead; diaggulp
+#: takes SIGBREAK as a stop (:data:`_STOP_SIGNALS`).
+_SOFT_STOP = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM) if os.name == "nt" \
+    else signal.SIGTERM
+
+
+def _hard_kill(pid: int) -> None:
+    """Kill ``pid`` and its children with no teardown, on Windows too."""
+    if os.name == "nt":
+        import subprocess  # noqa: PLC0415
+        r = subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode != 0:
+            os.kill(pid, signal.SIGTERM)   # TerminateProcess on Windows
+        return
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        os.kill(pid, signal.SIGKILL)
 
 
 def start_capture(port: str, out, *, state_path, preset: "str | None" = None,
@@ -1908,8 +1982,12 @@ def start_capture(port: str, out, *, state_path, preset: "str | None" = None,
             *(CAPTURE_DISARM if disarm else ()), "--report-json", str(report),
             *(["--capture-preset", preset] if preset else []), *args]
     with open(log, "w") as err:
+        # Own session on POSIX; own process group on Windows, so the
+        # CTRL_BREAK_EVENT that stop() sends reaches only the capture.
+        detach = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+                  if os.name == "nt" else {"start_new_session": True})
         proc = subprocess.Popen(argv, stdout=err, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, start_new_session=True)
+                                stdin=subprocess.DEVNULL, **detach)
     # Reap at once on exit, instead of a `[diaggulp] <defunct>` under the caller.
     threading.Thread(target=proc.wait, name=f"reap-diaggulp-{proc.pid}",
                      daemon=True).start()
@@ -2360,6 +2438,115 @@ def _usb_ids_for_tty(device_path: str) -> Optional[tuple[int, int]]:
             break
         cur = parent
     return None
+
+
+_R562L5_DIAG_COMP = (0x2DEE, 0x4D23)   # Orbic R562L5, MeiG diagnostic composition (if00 = DIAG)
+_R562L5_SLOT_HOLDERS = ("diag_socket_log", "diagbarf")
+
+
+def _usb_ids_serial_for_tty(device_path: str, usb_dir: Optional[str] = None
+                            ) -> tuple[Optional[tuple[int, int]], Optional[str]]:
+    """((vid, pid), iSerial) of the USB device behind a tty, via sysfs; (None, None) if unknown.
+    ``usb_dir`` (tests) is the tty's sysfs device node."""
+    try:
+        if usb_dir is None:
+            name = os.path.basename(os.path.realpath(device_path))
+            usb_dir = os.path.realpath(os.path.join("/sys/class/tty", name, "device"))
+    except OSError:
+        return None, None
+    cur = usb_dir
+    for _ in range(10):
+        vpath, ppath = os.path.join(cur, "idVendor"), os.path.join(cur, "idProduct")
+        if os.path.isfile(vpath) and os.path.isfile(ppath):
+            try:
+                with open(vpath) as fv, open(ppath) as fp:
+                    ids = (int(fv.read().strip(), 16), int(fp.read().strip(), 16))
+                spath = os.path.join(cur, "serial")
+                serial = None
+                if os.path.isfile(spath):
+                    with open(spath) as fs:
+                        serial = fs.read().strip() or None
+            except (OSError, ValueError):
+                return None, None
+            return ids, serial
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None, None
+
+
+def _ambiguous_by_id_units(device_path: str,
+                           usb_devices: str = "/sys/bus/usb/devices",
+                           usb_dir: Optional[str] = None) -> Optional[list[str]]:
+    """USB port paths of the units a by-id ``device_path`` could mean.
+
+    A modem with no iSerial gets by-id names without a serial, so two units of
+    one model want the same names and udev gives all of them to the unit that
+    enumerated last. Such a path does not pick a unit: a capture on it can land
+    on the wrong one (seen with two Pantech UML290s on one host). Returns the sorted port paths
+    of every serial-less device with this VID:PID when there are 2+, else None.
+    Unknown (no sysfs, not by-id, a serial) is None: refuse only on evidence.
+    Kept stdlib-only and local so the diaggulp carve gains no import."""
+    if not os.path.abspath(device_path).startswith("/dev/serial/by-id/"):
+        return None
+    ids, serial = _usb_ids_serial_for_tty(device_path, usb_dir=usb_dir)
+    if ids is None or serial:
+        return None
+    units = []
+    try:
+        names = sorted(os.listdir(usb_devices))
+    except OSError:
+        return None
+    for name in names:
+        bus, _, port = name.partition("-")  # a device dir is "1-2" / "1-4.1"
+        if not (bus.isdigit() and port and port.replace(".", "").isdigit()):
+            continue
+        d = os.path.join(usb_devices, name)
+        try:
+            with open(os.path.join(d, "idVendor")) as fv, open(os.path.join(d, "idProduct")) as fp:
+                dev_ids = (int(fv.read().strip(), 16), int(fp.read().strip(), 16))
+        except (OSError, ValueError):
+            continue
+        if dev_ids == ids and not os.path.isfile(os.path.join(d, "serial")):
+            units.append(name)
+    return units if len(units) > 1 else None
+
+
+def _r562l5_slot_holders(device_path: str, run=None, usb_dir: Optional[str] = None
+                         ) -> Optional[list[str]]:
+    """On-device consumers holding an Orbic R562L5's one DIAG slot, asked over adb.
+
+    The R562L5's diag-router serves one consumer at a time. When an on-device consumer (rayhunter's
+    ``diag_socket_log``, or a diagbarf node) starts, the host if00 session stops within seconds and
+    does not come back when the slot is released; only a fresh session re-arms it (measured on
+    a v1.0.85 unit). Returns the running holder names ([] = slot free), or None when the tty
+    is not an R562L5 in ``2dee:4d23`` or the unit could not be asked (unknown, never "free").
+    ``usb_dir`` (tests) is the tty's sysfs device node; by default it is resolved from /sys.
+    """
+    import subprocess
+    if run is None:
+        run = subprocess.run
+    ids, serial = _usb_ids_serial_for_tty(device_path, usb_dir)
+    if ids != _R562L5_DIAG_COMP or not serial:
+        return None
+    probe = "; ".join(f"pidof {n} >/dev/null 2>&1 && echo {n}" for n in _R562L5_SLOT_HOLDERS)
+    try:
+        r = run(["adb", "-s", serial, "shell", probe + "; true"],
+                capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    lines = {ln.strip() for ln in (r.stdout or "").splitlines()}
+    return [n for n in _R562L5_SLOT_HOLDERS if n in lines]
+
+
+def _r562l5_slot_warning(serial: str, holders: list[str]) -> str:
+    return (f"warning: Orbic R562L5 {serial}: {', '.join(holders)} holds the device's one DIAG "
+            "slot, so if00 will deliver nothing, or stop mid-capture if it is relaunched. "
+            "Free it first: stop that on-device consumer (for example rayhunter's "
+            "diag_socket_log or a diagbarf node) and keep it from restarting.")
 
 
 def _detect_flush_on_out_quirk(device_path: str) -> Optional[str]:
@@ -3173,14 +3360,14 @@ class _TolerantStream:
 
 
 def _install_stop_handlers(handler) -> dict:
-    """Point SIGTERM, SIGINT and SIGHUP at ``handler`` and return the old ones.
+    """Point every :data:`_STOP_SIGNALS` signal at ``handler``; return the old ones.
 
     SIGHUP is left alone when it is ignored, because a run under nohup ignores
     it on purpose.
     """
     replaced = {}
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        if sig == signal.SIGHUP and signal.getsignal(sig) is signal.SIG_IGN:
+    for sig in _STOP_SIGNALS:
+        if sig == getattr(signal, "SIGHUP", None) and signal.getsignal(sig) is signal.SIG_IGN:
             continue
         replaced[sig] = signal.signal(sig, handler)
     return replaced
@@ -3211,7 +3398,151 @@ def _hold_setup_stops(held: list):
     return _hold
 
 
-def _shield_teardown(deferred: list) -> dict:
+#: ``--exit-timeout`` default: the wall-clock budget for the teardown's
+#: DIAG steps (post-anchor, F3 restore, QSH disarm, log/event disarm). A modem
+#: that answers nothing but still accepts writes takes about 3 × 5 s per disarm
+#: step, so 60 s clears a silent port; only a step that never returns uses it all.
+EXIT_TIMEOUT_DEFAULT = 60.0
+#: Exit status when the teardown was cut short: the budget ran out, or a
+#: third stop signal arrived. The modem may be left armed; 3 stays "transport EOF".
+EXIT_PATH_TIMEOUT_CODE = 4
+
+
+class _ExitPathTimeout(BaseException):
+    """Raised inside the teardown when its DIAG steps must stop.
+
+    A ``BaseException`` so the ``except Exception`` guards around each step,
+    which keep one failed disarm from skipping the next, do not swallow it.
+    """
+
+
+class _ExitBudget:
+    """A hard wall-clock bound on the teardown's DIAG steps.
+
+    Every reply wait in the teardown is bounded, but a write is not: once the
+    modem stops draining its OUT endpoint, pyserial's ``write()`` (no
+    ``write_timeout``) waits in ``select()`` forever and a raw-fd ``os.write``
+    blocks in the kernel. Measured on an R562L5: alive 4 min 51 s past
+    ``--seconds 15``, in ``do_select``. ``SIGALRM`` interrupts either syscall,
+    and the handler raises :class:`_ExitPathTimeout` out of it.
+
+    ``step`` is set by the caller before each step, so a report can name the
+    one that did not answer. ``fire()`` is also the third-stop escape. Both are
+    no-ops unless the budget is armed, so nothing raises once the DIAG steps
+    are over. With ``seconds <= 0``, or off the main thread (where Python
+    cannot install signal handlers), only ``fire()`` can end it.
+
+    Without ``SIGALRM`` (on Windows) a watchdog thread does it: on expiry
+    it raises :class:`_ExitPathTimeout` in the thread that entered the budget
+    (an async exception, delivered at its next bytecode) and calls
+    ``on_expire``, which the caller points at closing the port. A write
+    blocked in the kernel never runs bytecode; closing its handle is what
+    makes it return.
+    """
+
+    def __init__(self, seconds: float, on_expire=None) -> None:
+        self.seconds = float(seconds or 0)
+        self.step: Optional[str] = None
+        self.expired: Optional[str] = None
+        self.on_expire = on_expire
+        self._armed = False
+        self._timer = False
+        self._old_handler = None
+        self._watchdog: Optional[threading.Timer] = None
+        self._lock = threading.Lock()
+        self._target: Optional[int] = None
+        self._async_sent = False
+
+    def __enter__(self) -> "_ExitBudget":
+        self._armed = True
+        if self.seconds <= 0:
+            return self
+        if hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer"):
+            if threading.current_thread() is threading.main_thread():
+                self._old_handler = signal.signal(signal.SIGALRM, self._on_alarm)
+                signal.setitimer(signal.ITIMER_REAL, self.seconds)
+                self._timer = True
+            return self
+        self._target = threading.get_ident()
+        self._watchdog = threading.Timer(self.seconds, self._on_watchdog)
+        self._watchdog.daemon = True
+        self._watchdog.start()
+        return self
+
+    def _on_watchdog(self) -> None:
+        import ctypes  # noqa: PLC0415
+        with self._lock:
+            if not self._armed or self.expired is not None:
+                return
+            self.expired = "exit-path-timeout"
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                ctypes.c_ulong(self._target), ctypes.py_object(_ExitPathTimeout))
+            self._async_sent = True
+        if self.on_expire is not None:
+            try:
+                self.on_expire()
+            except Exception:
+                pass
+
+    def _on_alarm(self, signum, frame) -> None:
+        self.fire("exit-path-timeout")
+
+    def fire(self, reason: str) -> None:
+        if self._armed and self.expired is None:
+            self.expired = reason
+            raise _ExitPathTimeout(reason)
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        with self._lock:
+            self._armed = False    # first: an alarm landing now must not raise
+            if self._async_sent and exc_type is not _ExitPathTimeout:
+                # Sent but not yet delivered: withdraw it, so it cannot land
+                # in the code after the budget.
+                import ctypes  # noqa: PLC0415
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_ulong(self._target), None)
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+            self._watchdog = None
+        if self._timer:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, self._old_handler)
+            self._timer = False
+        return exc_type is _ExitPathTimeout
+
+    def report(self) -> "Optional[dict]":
+        if self.expired is None:
+            return None
+        return {"reason": self.expired, "step": self.step,
+                "budget_s": self.seconds}
+
+
+def _close_transport_quietly(client) -> None:
+    """Close ``client``'s transport, ignoring every error: the watchdog's ``on_expire``."""
+    try:
+        client._transport.close()
+    except Exception:
+        pass
+
+
+def _discard_pending_output(client: DiagClient) -> None:
+    """Drop the tty's unsent output so ``close()`` does not wait it out.
+
+    Closing a tty waits for pending output to drain (usb-serial's
+    ``closing_wait`` is 30 s). After the budget ran out, that output is a
+    command the modem is not taking. Best-effort; only called on expiry.
+    """
+    try:
+        if termios is None:   # Windows: on_expire already closed the port
+            return
+        fd = client._transport.fileno()
+        if fd >= 0 and os.isatty(fd):
+            termios.tcflush(fd, termios.TCOFLUSH)
+    except Exception:
+        pass
+
+
+def _shield_teardown(deferred: list, on_repeat=None) -> dict:
     """Make the capture teardown run to the end.
 
     The first SIGTERM/SIGINT ends the read loop as ``KeyboardInterrupt``. A
@@ -3223,11 +3554,18 @@ def _shield_teardown(deferred: list) -> dict:
     teardown is already the stop. SIGKILL cannot be caught; ``timeout -k``
     still has the last word. Returns the handlers it replaced, for the caller
     to put back once the teardown is over.
+
+    ``on_repeat`` is called from the second held stop on, i.e. the
+    third stop counting the one that ended the read loop. A supervisor re-sends
+    once; an operator who presses Ctrl-C a third time wants out, and the
+    teardown's own ``--exit-timeout`` may still be a minute away.
     """
     def _defer(signum, frame):
         deferred.append(signum)
+        if on_repeat is not None and len(deferred) >= 2:
+            on_repeat()
     replaced = {}
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for sig in _STOP_SIGNALS:
         if signal.getsignal(sig) is not signal.SIG_IGN:
             replaced[sig] = signal.signal(sig, _defer)
     if not isinstance(sys.stderr, _TolerantStream):
@@ -3275,7 +3613,6 @@ def slurp(
     exits **0** instead of inheriting ``timeout(1)``'s 124. ``None`` (default)
     is the historical behaviour: run until EOF or a signal."""
     transport = client._transport
-    fileno = transport.fileno()
     bytes_written = 0
     start = time.monotonic()
     base_select_timeout = min(1.0, kick_interval) if kick_fn else 1.0
@@ -3322,7 +3659,7 @@ def slurp(
                 pass
             next_kick = time.monotonic() + kick_interval
         try:
-            ready, _, _ = select.select([fileno], [], [], select_timeout)
+            ready = wait_readable(transport, select_timeout)
         except (KeyboardInterrupt, InterruptedError):
             _stop("signal")
             break
@@ -3357,7 +3694,6 @@ def slurp(
                 try:
                     client = reconnect_fn()
                     transport = client._transport
-                    fileno = transport.fileno()
                     print("diaggulp: DIAG channel re-opened + re-armed "
                           f"after {now - reset_since:.0f}s of reset", file=sys.stderr)
                 except Exception as rexc:   # noqa: BLE001 — best-effort, keep trying
@@ -3427,7 +3763,6 @@ def slurp_rotating(
     The channel-reset ride-out deliberately stays in :func:`slurp` alone;
     this loop keeps its original, simpler error surface."""
     transport = client._transport
-    fileno = transport.fileno()
     bytes_written = 0
     start = time.monotonic()
     base_select_timeout = min(1.0, kick_interval) if kick_fn else 1.0
@@ -3456,8 +3791,7 @@ def slurp_rotating(
                 except OSError:
                     pass  # busy modem; stream already flowing
                 next_kick = time.monotonic() + kick_interval
-            ready, _, _ = select.select([fileno], [], [], select_timeout)
-            if not ready:
+            if not wait_readable(transport, select_timeout):
                 continue
             data = transport.read(chunk_size)
             if not data:
@@ -4740,6 +5074,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "left alone. Use the two together for a one-shot capture.",
     )
     parser.add_argument(
+        "--exit-timeout", type=float, default=EXIT_TIMEOUT_DEFAULT,
+        metavar="SECONDS",
+        help="Hard wall-clock budget for the teardown's DIAG steps (post-anchor, "
+             "F3 restore, QSH disarm, log/event disarm), default "
+             f"{EXIT_TIMEOUT_DEFAULT:g}. When the modem stops draining its OUT "
+             "endpoint, a teardown write can block forever. On expiry the "
+             "remaining DIAG steps are skipped (the modem may be LEFT ARMED), "
+             "the output is still closed, --report-json names the step that did "
+             "not answer (stop_reason exit-path-timeout), and the run exits "
+             f"{EXIT_PATH_TIMEOUT_CODE}. A third stop signal ends the teardown "
+             "the same way at once. 0 disables the clock.",
+    )
+    parser.add_argument(
         "--report-json", metavar="PATH", default=None,
         help="On exit, write a JSON report of what the teardown disarmed and "
              "whether each disarm was verified on the stream (F3 restore, QSH "
@@ -5215,6 +5562,19 @@ def main(argv: Optional[list[str]] = None) -> int:
                       "(no running qcseriald-darwin DIAG port found on macOS)",
                       file=sys.stderr)
                 return 2
+        if args.device:
+            _twins = _ambiguous_by_id_units(args.device)
+            if _twins:
+                print(f"error: {args.device} does not pick one unit: {len(_twins)} "
+                      f"devices with this VID:PID and no USB iSerial are on the bus "
+                      f"({', '.join(_twins)}), and every by-id name points at the one "
+                      "that enumerated last. Pass the unit's /dev/serial/by-path/... "
+                      "port instead.", file=sys.stderr)
+                return 2
+            _holders = _r562l5_slot_holders(args.device)
+            if _holders:
+                _, _r5_serial = _usb_ids_serial_for_tty(args.device)
+                print(_r562l5_slot_warning(_r5_serial or "?", _holders), file=sys.stderr)
         if args.wait_ready > 0:
             client = _wait_diag_ready(
                 lambda: DiagClient.from_serial(args.device, args.baud),
@@ -5781,7 +6141,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         # The disarms below are the only thing standing between the modem and
         # a port streaming to nobody, so nothing may cut them short.
         _stderr_before_teardown = sys.stderr
-        _handlers_before_teardown = _shield_teardown(_deferred_signals)
+        _exit_budget = _ExitBudget(
+            getattr(args, "exit_timeout", EXIT_TIMEOUT_DEFAULT),
+            # Only the no-SIGALRM watchdog (Windows) calls this: a
+            # write blocked in the kernel returns once its port is closed.
+            on_expire=lambda: _close_transport_quietly(client))
+        _handlers_before_teardown = _shield_teardown(
+            _deferred_signals,
+            on_repeat=lambda: _exit_budget.fire("repeated-stop"))
         # --report-json: what the teardown below disarmed, and whether
         # each disarm was verified, for a caller that is not reading stderr.
         teardown_report: dict = {
@@ -5810,70 +6177,90 @@ def main(argv: Optional[list[str]] = None) -> int:
         if nmea_sidecar is not None:
             nmea_sidecar.stop()
 
-        # --- Post-capture anchor ---
-        # Sent while the client is still open. Any log bytes consumed by
-        # _send_recv during the response handshake are not written to the
-        # output file — that's an acceptable few-ms loss at the tail of an
-        # already-aborted capture.
+        # The DIAG steps run under a hard wall-clock budget: a write to a
+        # modem that stopped draining its OUT endpoint never returns by itself.
         post_anchor: Optional[dict] = None
-        if anchor_enabled:
-            post_anchor = _emit_boundary_anchor(
-                client, which="post", timeout=args.anchor_timeout,
-                telit_quirk=bool(args.telit_quirk), quiet=args.quiet,
-            )
-
-        # --- Opt-in F3 runtime-mask restore ---
-        # Sent while the client is still open, and deliberately NOT the default:
-        # a capture meant to leave the modem armed for a following passive tap
-        # would be broken by an automatic restore, silently. The pre-arm value
-        # was logged unconditionally at arm time either way.
-        if getattr(args, "restore_f3_mask_on_exit", False):
-            if f3_pre_arm_mask is None:
-                teardown_report["f3"] = {"verdict": "nothing-to-restore"}
-                print(
-                    "diaggulp: --restore-f3-mask-on-exit was requested but the "
-                    "pre-arm F3 runtime mask was never read (no arm happened, or "
-                    "the readback failed) — nothing to restore",
-                    file=sys.stderr,
-                )
-            else:
-                try:
-                    ok = restore_ext_msg_rt_mask(client, f3_pre_arm_mask)
-                    teardown_report["f3"] = {"verdict": "verified" if ok else "not-verified"}
-                except Exception as exc:      # teardown must never raise
-                    teardown_report["f3"] = {"verdict": "error", "error": str(exc)}
-                    print(
-                        f"diaggulp: ⚠️ F3 runtime-mask restore raised ({exc}); "
-                        "the modem is left at the armed mask",
-                        file=sys.stderr,
+        try:
+            with _exit_budget:
+                if len(_deferred_signals) >= 2:   # a third stop came before the budget
+                    _exit_budget.fire("repeated-stop")
+                # --- Post-capture anchor ---
+                # Sent while the client is still open. Any log bytes consumed by
+                # _send_recv during the response handshake are not written to the
+                # output file — that's an acceptable few-ms loss at the tail of an
+                # already-aborted capture.
+                if anchor_enabled:
+                    _exit_budget.step = "post-anchor"
+                    post_anchor = _emit_boundary_anchor(
+                        client, which="post", timeout=args.anchor_timeout,
+                        telit_quirk=bool(args.telit_quirk), quiet=args.quiet,
                     )
 
-        # --- Opt-in QSH-trace disarm ---
-        # Opt-in for the same reason as the F3 restore: a run meant to leave the
-        # modem armed for a following passive tap must not be disarmed silently.
-        if getattr(args, "disarm_qsh_on_exit", False):
-            qsh_verdict = _qsh_exit_disarm(
-                client, trace_armed=qsh_armed_here,
-                metrics_armed=qsh_metrics_armed_here)
-            teardown_report["qsh"] = dict(qsh_verdict)
-            print(f"diaggulp: QSH exit disarm verdict: trace={qsh_verdict['trace']} "
-                  f"metrics={qsh_verdict['metrics']}",
-                  file=sys.stderr)
+                # --- Opt-in F3 runtime-mask restore ---
+                # Sent while the client is still open, and deliberately NOT the default:
+                # a capture meant to leave the modem armed for a following passive tap
+                # would be broken by an automatic restore, silently. The pre-arm value
+                # was logged unconditionally at arm time either way.
+                if getattr(args, "restore_f3_mask_on_exit", False):
+                    _exit_budget.step = "f3-restore"
+                    if f3_pre_arm_mask is None:
+                        teardown_report["f3"] = {"verdict": "nothing-to-restore"}
+                        print(
+                            "diaggulp: --restore-f3-mask-on-exit was requested but the "
+                            "pre-arm F3 runtime mask was never read (no arm happened, or "
+                            "the readback failed) — nothing to restore",
+                            file=sys.stderr,
+                        )
+                    else:
+                        try:
+                            ok = restore_ext_msg_rt_mask(client, f3_pre_arm_mask)
+                            teardown_report["f3"] = {"verdict": "verified" if ok else "not-verified"}
+                        except Exception as exc:      # teardown must never raise
+                            teardown_report["f3"] = {"verdict": "error", "error": str(exc)}
+                            print(
+                                f"diaggulp: ⚠️ F3 runtime-mask restore raised ({exc}); "
+                                "the modem is left at the armed mask",
+                                file=sys.stderr,
+                            )
 
-        # --- Opt-in log-mask + event-reporting disarm ---
-        # Last, so the F3 / QSH windows above still see whatever they measure.
-        # Opt-in for the same reason as both of those.
-        if getattr(args, "disarm_logs_on_exit", False):
-            if passive:
-                teardown_report["logs"] = {"verdict": "passive-transport"}
-                print(
-                    "diaggulp: --disarm-logs-on-exit ignored on passive transport "
-                    f"{args.transport} (no writable command path)",
-                    file=sys.stderr,
-                )
-            else:
-                teardown_report["logs"] = _disarm_logs_and_events(
-                    client, telit_quirk=bool(args.telit_quirk))
+                # --- Opt-in QSH-trace disarm ---
+                # Opt-in for the same reason as the F3 restore: a run meant to leave the
+                # modem armed for a following passive tap must not be disarmed silently.
+                if getattr(args, "disarm_qsh_on_exit", False):
+                    _exit_budget.step = "qsh-disarm"
+                    qsh_verdict = _qsh_exit_disarm(
+                        client, trace_armed=qsh_armed_here,
+                        metrics_armed=qsh_metrics_armed_here)
+                    teardown_report["qsh"] = dict(qsh_verdict)
+                    print(f"diaggulp: QSH exit disarm verdict: trace={qsh_verdict['trace']} "
+                          f"metrics={qsh_verdict['metrics']}",
+                          file=sys.stderr)
+
+                # --- Opt-in log-mask + event-reporting disarm ---
+                # Last, so the F3 / QSH windows above still see whatever they measure.
+                # Opt-in for the same reason as both of those.
+                if getattr(args, "disarm_logs_on_exit", False):
+                    if passive:
+                        teardown_report["logs"] = {"verdict": "passive-transport"}
+                        print(
+                            "diaggulp: --disarm-logs-on-exit ignored on passive transport "
+                            f"{args.transport} (no writable command path)",
+                            file=sys.stderr,
+                        )
+                    else:
+                        _exit_budget.step = "logs-disarm"
+                        teardown_report["logs"] = _disarm_logs_and_events(
+                            client, telit_quirk=bool(args.telit_quirk))
+
+        except _ExitPathTimeout:
+            pass   # _ExitBudget.__exit__ swallows it; this catches one raised inside __exit__
+        if _exit_budget.expired is not None:
+            _discard_pending_output(client)
+            print(f"diaggulp: ⛔ teardown cut short at step {_exit_budget.step!r} "
+                  f"({_exit_budget.expired}, budget {_exit_budget.seconds:g} s): the "
+                  "modem stopped answering; later DIAG steps were SKIPPED and it may "
+                  f"be LEFT ARMED. Exit {EXIT_PATH_TIMEOUT_CODE}.",
+                  file=sys.stderr, flush=True)
 
         if writer is not None:
             writer.close()
@@ -5950,7 +6337,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                   f"", file=sys.stderr)
         if getattr(args, "report_json", None):
             teardown_report["deferred_signals"] = len(_deferred_signals)
-            teardown_report["stop_reason"] = (stop_info or {}).get("reason")
+            capture_reason = (stop_info or {}).get("reason")
+            teardown_report["capture_stop_reason"] = capture_reason
+            teardown_report["exit_path"] = _exit_budget.report()
+            teardown_report["stop_reason"] = (
+                "exit-path-timeout" if _exit_budget.expired else capture_reason)
             _write_report_json(args.report_json, teardown_report)
         sys.stderr = _stderr_before_teardown
         for _sig, _handler in _handlers_before_teardown.items():
@@ -5968,6 +6359,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     code, alarm = _capture_exit(stop_info, bytes_written)
     if alarm:
         print(alarm, file=sys.stderr, flush=True)
+    if _exit_budget.expired is not None:   # a stalled teardown outranks a clean capture
+        return EXIT_PATH_TIMEOUT_CODE
     return code
 
 

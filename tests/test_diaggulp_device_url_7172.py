@@ -7,6 +7,7 @@ with ``FileNotFoundError`` before any network I/O. ``main`` now refuses a
 """
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -56,4 +57,9 @@ def test_main_exits_2_before_opening_anything(monkeypatch, capsys):
 
 def test_help_has_no_hard_coded_dot_py_prog():
     # prog follows argv[0]; it must not be pinned to "diaggulp.py".
-    assert d.build_arg_parser().prog == Path(sys.argv[0]).name
+    # Compare with argparse's own default, not basename(argv[0]): on Python
+    # 3.14 a run under `python -m pytest` defaults prog to "python -m pytest",
+    # while argv[0] is pytest's __main__.py.
+    prog = d.build_arg_parser().prog
+    assert prog == argparse.ArgumentParser().prog
+    assert prog != "diaggulp.py" or Path(sys.argv[0]).name == "diaggulp.py"

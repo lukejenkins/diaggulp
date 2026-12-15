@@ -25,9 +25,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import importlib.util
 
+from _diaggulp_path import DIAGGULP_PY  # noqa: E402  (the tree's, else the installed one)
 _SPEC = importlib.util.spec_from_file_location(
     "diaggulp_4143",
-    os.path.join(os.path.dirname(__file__), "..", "diaggulp.py"),
+    DIAGGULP_PY,
 )
 diaggulp = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(diaggulp)
@@ -596,7 +597,7 @@ def test_the_teardown_restore_is_gated_on_the_flag_and_on_having_a_reading():
     import argparse
 
     source = open(
-        os.path.join(os.path.dirname(__file__), "..", "diaggulp.py"),
+        DIAGGULP_PY,
         encoding="utf-8",
     ).read()
     assert 'getattr(args, "restore_f3_mask_on_exit", False)' in source, (

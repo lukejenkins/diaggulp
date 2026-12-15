@@ -179,7 +179,7 @@ class TestSlurpLoop:
         out_fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT, 0o644)
 
         # Mock select.select to immediately mark fd ready
-        with patch("diaggulp.select.select", return_value=([-999], [], [])):
+        with patch("diagmunge.transport.select.select", return_value=([-999], [], [])):
             try:
                 bytes_written, elapsed = diaggulp.slurp(client, out_fd)
             finally:
@@ -199,7 +199,7 @@ class TestSlurpLoop:
         out_path = tmp_path / "out2.bin"
         out_fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT, 0o644)
         try:
-            with patch("diaggulp.select.select", return_value=([-999], [], [])):
+            with patch("diagmunge.transport.select.select", return_value=([-999], [], [])):
                 bytes_written, _ = diaggulp.slurp(client, out_fd)
         finally:
             os.close(out_fd)
@@ -220,7 +220,7 @@ class TestSlurpLoop:
 
         out_path = tmp_path / "reset.bin"
         out_fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT, 0o644)
-        with patch("diaggulp.select.select", return_value=([-999], [], [])), \
+        with patch("diagmunge.transport.select.select", return_value=([-999], [], [])), \
                 patch("diaggulp.time.sleep"):
             try:
                 bytes_written, _ = diaggulp.slurp(client, out_fd)
@@ -240,7 +240,7 @@ class TestSlurpLoop:
 
         out_fd = os.open(str(tmp_path / "bad.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
         try:
-            with patch("diaggulp.select.select", return_value=([-999], [], [])):
+            with patch("diagmunge.transport.select.select", return_value=([-999], [], [])):
                 with pytest.raises(OSError):
                     diaggulp.slurp(client, out_fd)
         finally:
@@ -259,7 +259,7 @@ class TestSlurpLoop:
         clock = itertools.count(0.0, 100.0)
         out_fd = os.open(str(tmp_path / "dead.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
         try:
-            with patch("diaggulp.select.select", return_value=([-999], [], [])), \
+            with patch("diagmunge.transport.select.select", return_value=([-999], [], [])), \
                     patch("diaggulp.time.sleep"), \
                     patch("diaggulp.time.monotonic", side_effect=lambda: next(clock)):
                 with pytest.raises(OSError):
@@ -289,7 +289,7 @@ class TestSlurpLoop:
         out_path = tmp_path / "reopen.bin"
         out_fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT, 0o644)
         try:
-            with patch("diaggulp.select.select", return_value=([1], [], [])), \
+            with patch("diagmunge.transport.select.select", return_value=([1], [], [])), \
                     patch("diaggulp.time.sleep"), \
                     patch("diaggulp.time.monotonic", side_effect=lambda: next(clock)):
                 bytes_written, _ = diaggulp.slurp(
@@ -451,7 +451,7 @@ class TestSlurpKeepAlive:
         out_path = tmp_path / "ka.bin"
         out_fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT, 0o644)
         # kick_interval 0 -> a kick is due on every loop iteration.
-        with patch("diaggulp.select.select", return_value=([-999], [], [])):
+        with patch("diagmunge.transport.select.select", return_value=([-999], [], [])):
             try:
                 written, _ = diaggulp.slurp(
                     client, out_fd,
@@ -475,7 +475,7 @@ class TestSlurpKeepAlive:
         client._transport = fake_transport
         kicks = []
         out_fd = os.open(str(tmp_path / "flow.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
-        with patch("diaggulp.select.select", return_value=([-999], [], [])):
+        with patch("diagmunge.transport.select.select", return_value=([-999], [], [])):
             try:
                 diaggulp.slurp(
                     client, out_fd,
@@ -499,7 +499,7 @@ class TestSlurpKeepAlive:
 
         out_path = tmp_path / "tol.bin"
         out_fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT, 0o644)
-        with patch("diaggulp.select.select", return_value=([-999], [], [])):
+        with patch("diagmunge.transport.select.select", return_value=([-999], [], [])):
             try:
                 written, _ = diaggulp.slurp(
                     client, out_fd, kick_fn=boom, kick_interval=0.0,
@@ -517,7 +517,7 @@ class TestSlurpKeepAlive:
         client = MagicMock()
         client._transport = fake_transport
         out_fd = os.open(str(tmp_path / "p.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
-        with patch("diaggulp.select.select", return_value=([-999], [], [])):
+        with patch("diagmunge.transport.select.select", return_value=([-999], [], [])):
             try:
                 written, _ = diaggulp.slurp(client, out_fd)
             finally:

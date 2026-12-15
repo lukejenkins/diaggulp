@@ -8,16 +8,6 @@ Licensed under the Apache License, Version 2.0. See the LICENSE file
 for the full license text.
 
 ------------------------------------------------------------------------
-Acknowledgements
-------------------------------------------------------------------------
-
-Host-side DIAG capture and decoding was pioneered by projects
-including QCSuper and SCAT. diaggulp does not incorporate their code; it
-is a first-party implementation of just the capture step, but it stands
-on the reverse-engineering and documentation those projects contributed
-to the community, and interoperates with them by design.
-
-------------------------------------------------------------------------
 Dependencies
 ------------------------------------------------------------------------
 

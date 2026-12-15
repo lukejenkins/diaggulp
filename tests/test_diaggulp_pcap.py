@@ -262,6 +262,9 @@ class _StubSock:
     def recv(self, n):
         return self._dgs.pop(0) if self._dgs else b""
 
+    def recvfrom(self, n):
+        return self.recv(n), ("127.0.0.1", 0)
+
     def fileno(self):
         return -1
 

@@ -13,8 +13,9 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from _diaggulp_path import DIAGGULP_PY  # noqa: E402  (the tree's, else the installed one)
 _SPEC = importlib.util.spec_from_file_location(
-    "diaggulp_5546", os.path.join(os.path.dirname(__file__), "..", "diaggulp.py"))
+    "diaggulp_5546", DIAGGULP_PY)
 diaggulp = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(diaggulp)
 
@@ -137,7 +138,7 @@ def test_enable_reports_whether_this_run_armed_it():
 
 def test_the_flag_parses_and_defaults_off():
     """Opt-in, like --restore-f3-mask-on-exit: a run meant to leave QSH armed must keep it."""
-    src = open(os.path.join(os.path.dirname(__file__), "..", "diaggulp.py")).read()
+    src = open(DIAGGULP_PY).read()
     assert '"--disarm-qsh-on-exit", action="store_true"' in src
     # teardown gates on THIS run's arm, never on the flag alone. The
     # gate is _qsh_exit_disarm(trace_armed=…, metrics_armed=…), whose behaviour

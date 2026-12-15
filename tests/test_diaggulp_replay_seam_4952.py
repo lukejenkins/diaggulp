@@ -51,7 +51,7 @@ def _run(loop: str, reads: list[bytes], tmp_path, capsys):
     client._transport = transport
     stop_info: dict = {}
     out = tmp_path / "cap.bin"
-    with patch("diaggulp.select.select", return_value=([-999], [], [])):
+    with patch("diagmunge.transport.select.select", return_value=([-999], [], [])):
         if loop == "slurp":
             fd = os.open(str(out), os.O_WRONLY | os.O_CREAT, 0o644)
             try:
