@@ -555,6 +555,34 @@ def _all_logs_mask_bytes(bitsize: int) -> bytes:
     return mask
 
 
+def _clear_excluded_codes(mask: bytes, log_type: int,
+                          exclude: "frozenset[int]") -> "tuple[bytes, list[int]]":
+    """Pure: ``mask`` for ``log_type`` with the bits of ``exclude`` cleared, and
+    the codes that were set in it (``--exclude-log-code``).
+
+    For a log code that breaks the modem or the capture: on a TCL MW513U
+    (SDX62), arming 0x1D48 alone crashes the modem within 31 s.
+    """
+    out = bytearray(mask)
+    cleared = []
+    for code in sorted(exclude):
+        item = code & 0xFFF
+        if code >> 12 != log_type or item // 8 >= len(out):
+            continue
+        bit = 1 << (item % 8)
+        if out[item // 8] & bit:
+            out[item // 8] &= ~bit & 0xFF
+            cleared.append(code)
+    return bytes(out), cleared
+
+
+def _excluded_note(cleared: "list[int]") -> str:
+    """Suffix for the "subscribed to all" line, so the log names what is off."""
+    if not cleared:
+        return ""
+    return " (excluded: " + ", ".join(f"0x{c:04X}" for c in cleared) + ")"
+
+
 # Vendor SPC bodies to try, in order, when --spc auto is requested. The EG25/EC25
 # MDM9607 family was reported to gate LOG_CONFIG (0x73) behind an SPC;
 # the gate did not reproduce on two EG25-G builds. DIAG_SPC_F is 0x41.
@@ -641,6 +669,25 @@ def build_log_config_retrieve_ranges_request() -> bytes:
     return pack("<3xI", LOG_CFG_RETRIEVE_RANGES)
 
 
+def log_range_num_items(last_items) -> "tuple[int, ...]":
+    """Pure: turn the 16 RETRIEVE_RANGES values into per-group ITEM COUNTS.
+
+    Each value is the group's **inclusive last item** (the firmware's
+    ``log_last_item_tbl`` = ``LOG_GET_ITEM_NUM(LOG_*_LAST_C)``), not a count:
+    the MC7750 DSP2 mask check rejects only ``item > tbl[equip]``, and the
+    stored manifests' values end in ``0x…FF`` (``0x1FF``, ``0x4FF``) and never
+    in ``0x…00``. So a group answering ``v`` holds items ``0..v``: ``v + 1`` of
+    them. Read as a count, the top code of every group (e.g. MC7750 ``0x000D``)
+    was never set in the SET_MASK bitmask.
+
+    A group answering 0 is treated as empty, as diaggulp always has; the wire
+    cannot tell "empty" from "item 0 only" (no group seen so far has been the
+    latter). Every caller downstream of this keeps COUNT semantics: mask size,
+    ``num_items`` and the ``item < count`` range check.
+    """
+    return tuple(int(v) + 1 if v else 0 for v in last_items)
+
+
 def build_log_config_set_mask_request(
     log_type: int, num_items: int, mask: bytes
 ) -> bytes:
@@ -678,8 +725,10 @@ def _require_nonzero_log_ranges(bitsizes: "tuple[int, ...]") -> None:
         )
 
 
-def _build_all_logs_mask(client: DiagClient) -> None:
-    """Send a log mask that subscribes to EVERY log code in EVERY group.
+def _build_all_logs_mask(client: DiagClient,
+                         exclude: "frozenset[int]" = frozenset()) -> None:
+    """Send a log mask that subscribes to EVERY log code in EVERY group,
+    minus ``exclude`` (``--exclude-log-code``).
 
     Every item bit of every advertised log type is set to 1 (the bit layout
     :func:`_narrow_mask_bytes` documents), so the captured stream
@@ -702,15 +751,19 @@ def _build_all_logs_mask(client: DiagClient) -> None:
     resp = _log_config_reply_body(result, LOG_CFG_RETRIEVE_RANGES,
                                   "log type ranges")
 
-    bitsizes = unpack_from("<16I", resp, calcsize(LOG_CFG_HDR_FMT))
+    # RETRIEVE_RANGES answers inclusive last items; count = last + 1.
+    bitsizes = log_range_num_items(unpack_from("<16I", resp, calcsize(LOG_CFG_HDR_FMT)))
     _require_nonzero_log_ranges(bitsizes)
 
     enabled_groups = 0
     total_codes = 0
+    excluded: "list[int]" = []
     for log_type, bitsize in enumerate(bitsizes):
         if not bitsize:
             continue
-        mask = _all_logs_mask_bytes(bitsize)
+        mask, cleared = _clear_excluded_codes(
+            _all_logs_mask_bytes(bitsize), log_type, exclude)
+        excluded += cleared
 
         result = client._send_recv(
             DIAG_LOG_CONFIG_F,
@@ -722,11 +775,11 @@ def _build_all_logs_mask(client: DiagClient) -> None:
                                f"log type 0x{log_type:x}")
 
         enabled_groups += 1
-        total_codes += bitsize
+        total_codes += bitsize - len(cleared)
 
     print(
         f"diaggulp: subscribed to all {total_codes} log codes across "
-        f"{enabled_groups} log groups",
+        f"{enabled_groups} log groups{_excluded_note(excluded)}",
         file=sys.stderr,
     )
 
@@ -853,7 +906,8 @@ def _build_narrow_mask(client: DiagClient, log_codes: "list[int]",
     resp = _log_config_reply_body(result, LOG_CFG_RETRIEVE_RANGES,
                                   "log type ranges")
 
-    bitsizes = unpack_from("<16I", resp, calcsize(LOG_CFG_HDR_FMT))
+    # RETRIEVE_RANGES answers inclusive last items; count = last + 1.
+    bitsizes = log_range_num_items(unpack_from("<16I", resp, calcsize(LOG_CFG_HDR_FMT)))
     if skip_unsupported:
         log_codes = _skip_unsupported(bitsizes, log_codes)
 
@@ -2779,7 +2833,7 @@ def _telit_log_config_xact(
 
 def _telit_retrieve_ranges(client: DiagClient) -> "tuple[int, ...]":
     """RETRIEVE_RANGES over the telit-quirk transaction. Returns the 16
-    per-log-type bitsizes. Raises RuntimeError on timeout or implausible sizes
+    per-log-type item counts (wire value + 1, :func:`log_range_num_items`). Raises RuntimeError on timeout or implausible sizes
     (a guard against any residual mis-correlation reaching the SET_MASK loop —
     a bogus bitsize would otherwise drive a multi-hundred-MB mask alloc)."""
     from struct import pack, unpack_from, calcsize
@@ -2792,7 +2846,8 @@ def _telit_retrieve_ranges(client: DiagClient) -> "tuple[int, ...]":
     _, status = unpack_from("<3xII", body)
     if status != 0:
         raise RuntimeError(f"RETRIEVE_RANGES failed (status={status})")
-    bitsizes = unpack_from("<16I", body, calcsize("<3xII"))
+    # RETRIEVE_RANGES answers inclusive last items; count = last + 1.
+    bitsizes = log_range_num_items(unpack_from("<16I", body, calcsize("<3xII")))
     if any(b > (1 << 20) for b in bitsizes):
         raise RuntimeError(
             f"RETRIEVE_RANGES returned implausible bitsizes {bitsizes} "
@@ -3145,7 +3200,8 @@ def _write_anchor_sidecar(capture_path: str, doc: dict, *, quiet: bool) -> None:
         )
 
 
-def _build_all_logs_mask_telit(client: DiagClient) -> None:
+def _build_all_logs_mask_telit(client: DiagClient,
+                               exclude: "frozenset[int]" = frozenset()) -> None:
     """All-logs handshake for the flush-on-OUT Telit/SDX20 path.
 
     Same RETRIEVE_RANGES -> per-type SET_MASK shape as :func:`_build_all_logs_mask`,
@@ -3155,15 +3211,19 @@ def _build_all_logs_mask_telit(client: DiagClient) -> None:
     _require_nonzero_log_ranges(bitsizes)
     enabled_groups = 0
     total_codes = 0
+    excluded: "list[int]" = []
     for log_type, bitsize in enumerate(bitsizes):
         if not bitsize:
             continue
-        _telit_set_mask(client, log_type, bitsize, _all_logs_mask_bytes(bitsize))
+        mask, cleared = _clear_excluded_codes(
+            _all_logs_mask_bytes(bitsize), log_type, exclude)
+        excluded += cleared
+        _telit_set_mask(client, log_type, bitsize, mask)
         enabled_groups += 1
-        total_codes += bitsize
+        total_codes += bitsize - len(cleared)
     print(
         f"diaggulp: [telit-quirk] subscribed to all {total_codes} log codes "
-        f"across {enabled_groups} log groups",
+        f"across {enabled_groups} log groups{_excluded_note(excluded)}",
         file=sys.stderr,
     )
 
@@ -4678,7 +4738,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["serial", "tcp", "udp", "tcp-connect", "udp-listen", "pcap",
                  "libusb"],
         default="serial",
-        help="DIAG transport (default: serial). 'tcp-connect' dials a device "
+        help="DIAG transport (default: serial, or libusb when --usb-vid and "
+             "--usb-pid are given with no device path). 'tcp-connect' dials a device "
              "that LISTENS (the diagbarf TCP sink); 'udp-listen' "
              "passively reassembles the DGE1-framed UDP stream. Both are "
              "passive consumers (the on-device daemon already armed the mask), "
@@ -4849,6 +4910,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "capture, pass the code under test plus any liveness canary, e.g. "
              "--log-code 0xB8D1 --log-code 0x1875. Hex (0x...) or decimal. "
              "Ignored under --no-mask.",
+    )
+    parser.add_argument(
+        "--exclude-log-code", action="append", default=None, type=_parse_int_arg,
+        metavar="0xXXXX",
+        help="Leave this DIAG log code out of the log mask (repeatable): the "
+             "default all-logs mask minus the named codes. For a code "
+             "that crashes the modem or corrupts the capture, e.g. 0x1D48 on "
+             "the TCL MW513U. Refused where diaggulp sets no log mask "
+             "(--no-mask, --passive, a passive --transport) and with "
+             "--log-code, which already names every code it arms.",
     )
     parser.add_argument(
         "--skip-unsupported-log-codes", action="store_true",
@@ -5389,10 +5460,37 @@ def _apply_passive_transport_policy(args) -> bool:
     return True
 
 
+def _transport_given(argv: list[str]) -> bool:
+    """True when ``--transport`` appears on the (preset-expanded) command line."""
+    return any(a == "--transport" or a.startswith("--transport=") for a in argv)
+
+
+def _infer_libusb_transport(args, argv: list[str]) -> Optional[str]:
+    """Select ``libusb`` when ``--usb-vid``/``--usb-pid`` alone name the modem.
+
+    ``--transport`` defaults to ``serial``, so a run given only the USB ids used
+    to resolve to serial, find no device path, and exit 2 (on macOS: "no running
+    qcseriald-darwin DIAG port found"). Backgrounded, that is a silent no-capture.
+    The help already says the ids select libusb, and ``diag_ts_f_anchor.py``
+    infers it the same way. An explicit ``--transport`` or a positional
+    device path still wins. Returns the info line to print, or ``None``.
+    """
+    if _transport_given(argv) or args.device:
+        return None
+    if args.usb_vid is None or args.usb_pid is None:
+        return None
+    args.transport = "libusb"
+    return (f"--usb-vid/--usb-pid given with no device or --transport: using "
+            f"--transport libusb ({args.usb_vid:04x}:{args.usb_pid:04x})")
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_arg_parser()
     argv = expand_capture_preset(list(sys.argv[1:] if argv is None else argv))
     args = parser.parse_args(argv)
+    inferred = _infer_libusb_transport(args, argv)
+    if inferred:
+        print(f"info: {inferred}", file=sys.stderr)
     url_err = _device_url_error(args.device)
     if url_err:
         parser.error(url_err)
@@ -5429,6 +5527,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     # is refused, not silently dropped, and no arm notice prints for it.
     passive_transport = (args.transport in _PASSIVE_TRANSPORTS
                          and not getattr(args, "client_arms_mask", False))
+    # Refused, never ignored: an exclusion that did not apply would leave the
+    # caller believing a modem-crashing code is off.
+    exclude_codes = frozenset(args.exclude_log_code or ())
+    if exclude_codes and args.log_code:
+        parser.error("--exclude-log-code trims the all-logs mask; with "
+                     "--log-code, leave the code out of the list instead")
+    if exclude_codes and (args.no_mask or passive_transport):
+        parser.error("--exclude-log-code needs diaggulp to set the log mask, so "
+                     "it cannot be combined with --no-mask, --passive, or a "
+                     "passive --transport without --client-arms-mask")
+    bad = [c for c in exclude_codes if not 0 <= c <= 0xFFFF]
+    if bad:
+        parser.error(f"--exclude-log-code: not a 16-bit log code: {bad[0]:#x}")
     if (args.qsh_pairs_file or args.qsh_sweep) and (
             not args.qsh_trace or passive_transport):
         parser.error("--qsh-pairs-file / --qsh-sweep choose what --qsh-trace "
@@ -5582,7 +5693,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             if client is None:
                 return 1
         else:
-            client = DiagClient.from_serial(args.device, args.baud)
+            try:
+                client = DiagClient.from_serial(args.device, args.baud)
+            except OSError as exc:
+                if exc.errno != errno.EBUSY:
+                    raise
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
     elif args.transport == "tcp":
         client = DiagClient.from_tcp_server(args.host, args.port)
     elif args.transport == "udp":
@@ -5782,13 +5899,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                             client, narrow_codes,
                             skip_unsupported=args.skip_unsupported_log_codes)
                     else:
-                        _build_all_logs_mask_telit(client)
+                        _build_all_logs_mask_telit(client, exclude_codes)
                 elif narrow_codes:
                     _build_narrow_mask(
                         client, narrow_codes,
                         skip_unsupported=args.skip_unsupported_log_codes)
                 else:
-                    _build_all_logs_mask(client)
+                    _build_all_logs_mask(client, exclude_codes)
                 last_exc = None
                 break
             except ValueError as exc:
@@ -5828,6 +5945,22 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "may be empty if modem isn't already configured",
                 file=sys.stderr,
             )
+
+    # --- Pre-capture anchor, right after the log mask ---
+    # Log records flow from the moment the log mask is armed. The anchor used
+    # to wait until F3, QSH and the event mask were armed too, so the first
+    # records predated it by seconds (2.6 s on a C505 full-mask capture)
+    # and the correlator's anchor_pair rung read the gap as slope. Sent here,
+    # the gap is the log-mask handshake's last reply plus one round trip.
+    # Eligibility needs only to know that an output path is coming: the path
+    # itself, and the warnings about a missing one, are settled further down.
+    anchor_enabled = args.anchor_frame == "boundary" and bool(args.output)
+    pre_anchor: Optional[dict] = None
+    if anchor_enabled:
+        pre_anchor = _emit_boundary_anchor(
+            client, which="pre", timeout=args.anchor_timeout,
+            telit_quirk=bool(args.telit_quirk), quiet=args.quiet,
+        )
 
     # --- Optionally enable the F3 ext-msg debug stream ---
     # Independent of the log mask: F3 messages are the firmware's free-text
@@ -5905,10 +6038,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     # capture anchors every segment: VERNO at the run's two ends, and a
     # rotation_boundary anchor at each cut, which ends one segment and starts
     # the next. All segments share the modem's one DIAG time base.
-    anchor_enabled = (
-        args.anchor_frame == "boundary"
-        and resolved_output_path is not None
-    )
+    # anchor_enabled was decided before F3 arming, from args.output.
+    # Narrow it to the output actually opened; it can only agree or turn off.
+    anchor_enabled = anchor_enabled and resolved_output_path is not None
     if args.anchor_frame == "boundary" and not anchor_enabled:
         print(
             "warning: --anchor-frame=boundary requires --output (stdout "
@@ -5927,14 +6059,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             "correlation (gpsd fixes, AT polls, other modems on the same "
             "drive) must infer the offset instead of reading it.",
             file=sys.stderr,
-        )
-
-    # --- Pre-capture anchor ---
-    pre_anchor: Optional[dict] = None
-    if anchor_enabled:
-        pre_anchor = _emit_boundary_anchor(
-            client, which="pre", timeout=args.anchor_timeout,
-            telit_quirk=bool(args.telit_quirk), quiet=args.quiet,
         )
 
     # --- QSHRINK4 diag_id binding table request ---
@@ -5983,7 +6107,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     skip_unsupported=args.skip_unsupported_log_codes)
             else:
                 (_build_all_logs_mask_telit if args.telit_quirk
-                 else _build_all_logs_mask)(newc)
+                 else _build_all_logs_mask)(newc, exclude_codes)
             # re-arm F3 from the SAME plan the initial arm used — shared code,
             # not a re-derivation, so the two can never diverge. warn_only=False
             # so a failed re-arm reaches slurp()'s re-open retry instead of

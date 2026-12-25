@@ -85,7 +85,8 @@ def test_a_nonzero_range_still_subscribes(capsys):
     client, transport = _client([(_OP, _retrieve_reply(_ONE_GROUP)), (_OP, _set_mask_reply())])
     d._build_all_logs_mask(client)
     assert len(transport.writes) == 2      # RETRIEVE_RANGES + one SET_MASK
-    assert "subscribed to all 8 log codes across 1 log groups" in capsys.readouterr().err
+    # wire value 8 is the inclusive last item: items 0..8, nine codes
+    assert "subscribed to all 9 log codes across 1 log groups" in capsys.readouterr().err
 
 
 def test_all_zero_ranges_fail_the_flush_on_out_handshake(monkeypatch, capsys):

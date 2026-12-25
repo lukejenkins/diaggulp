@@ -162,5 +162,9 @@ def test_anchor_frame_none_writes_no_anchors_on_rotation(monkeypatch, tmp_path):
 def test_main_no_longer_skips_anchors_for_rotation():
     src = Path(DIAGGULP_PY).read_text()
     assert "not yet supported with" not in src
-    i = src.index("anchor_enabled = (")
-    assert "writer is None" not in src[i:i + 200]
+    # Eligibility is decided before F3 arming, then narrowed to the
+    # opened output. Neither statement may exclude a rotating writer.
+    for stmt in ("anchor_enabled = args.anchor_frame", "anchor_enabled = anchor_enabled and"):
+        i = src.index(stmt)
+        line = src[i:src.index("\n", i)]
+        assert "writer" not in line and "rotate" not in line, line
